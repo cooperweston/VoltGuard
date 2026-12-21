@@ -45,7 +45,7 @@ struct MenuBarLabelView: View {
                     .monospacedDigit()
             }
             if showWatts, let watts = viewModel.menuBarWattsText {
-                Text("· \(watts)")
+                Text(watts)
                     .monospacedDigit()
             }
         }

@@ -88,11 +88,39 @@ install -m 0755 -o root -g wheel "${BIN_DIR}/voltguard" /usr/local/bin/voltguard
 
 echo "==> Creating /Applications/VoltGuard.app bundle..."
 APP_BUNDLE="/Applications/VoltGuard.app"
+EXISTING_INSTALL=false
+if [[ -f "/Library/Application Support/VoltGuard/config.json" ]]; then
+    EXISTING_INSTALL=true
+fi
+
+APP_VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' "${REPO_ROOT}/Sources/VoltGuardCore/Models.swift" | head -n 1)"
+APP_VERSION="${APP_VERSION:-1.1.0}"
+BUILD_NUMBER="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo 1)"
+
+ICON_SRC="${REPO_ROOT}/Resources/VoltGuard.icns"
+if [[ ! -f "${ICON_SRC}" && -x "${REPO_ROOT}/scripts/generate-icon.swift" ]]; then
+    echo "==> Generating VoltGuard.icns app icon..."
+    if [[ -n "${REAL_USER}" && "${REAL_USER}" != "root" ]]; then
+        sudo -u "${REAL_USER}" swift "${REPO_ROOT}/scripts/generate-icon.swift" "${ICON_SRC}" || true
+    else
+        swift "${REPO_ROOT}/scripts/generate-icon.swift" "${ICON_SRC}" || true
+    fi
+fi
+
+if [[ -n "${REAL_UID}" ]]; then
+    echo "==> Stopping existing VoltGuard menu bar app before updating bundle..."
+    pkill -u "${REAL_UID}" -x VoltGuardApp 2>/dev/null || true
+    sleep 0.2
+fi
+
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 install -m 0755 "${BIN_DIR}/VoltGuardApp" "${APP_BUNDLE}/Contents/MacOS/VoltGuardApp"
+if [[ -f "${ICON_SRC}" ]]; then
+    install -m 0644 "${ICON_SRC}" "${APP_BUNDLE}/Contents/Resources/VoltGuard.icns"
+fi
 
-cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
+cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -103,6 +131,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
     <string>VoltGuard</string>
     <key>CFBundleExecutable</key>
     <string>VoltGuardApp</string>
+    <key>CFBundleIconFile</key>
+    <string>VoltGuard</string>
     <key>CFBundleIdentifier</key>
     <string>com.voltguard.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -112,21 +142,28 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 VoltGuard Contributors. MIT License.</string>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>alert</string>
 </dict>
 </plist>
 EOF
 
-echo "==> Ad-hoc signing /Applications/VoltGuard.app..."
-codesign -s - --force --deep "${APP_BUNDLE}"
+CODESIGN_ID="${VOLTGUARD_CODESIGN_IDENTITY:--}"
+echo "==> Signing /Applications/VoltGuard.app (identity: ${CODESIGN_ID})..."
+codesign -s "${CODESIGN_ID}" --force --deep "${APP_BUNDLE}"
 chmod -R a+rX "${APP_BUNDLE}"
 
 echo "==> Preparing support and log directories..."
@@ -153,7 +190,7 @@ cat > "${DAEMON_PLIST}" <<'EOF'
     <key>KeepAlive</key>
     <true/>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>/var/log/voltguardd.log</string>
     <key>StandardErrorPath</key>
@@ -173,11 +210,17 @@ if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" && -d "${REAL_HOME}" ]]; then
     AGENTS_DIR="${REAL_HOME}/Library/LaunchAgents"
     AGENT_PLIST="${AGENTS_DIR}/com.voltguard.app.plist"
 
-    echo "==> Installing LaunchAgent for user ${REAL_USER} (${AGENT_PLIST})..."
-    mkdir -p "${AGENTS_DIR}"
-    chown "${REAL_USER}:${REAL_GROUP}" "${AGENTS_DIR}"
+    echo "==> Starting VoltGuard menu bar app for ${REAL_USER} (uid ${REAL_UID})..."
+    pkill -u "${REAL_UID}" -x VoltGuardApp 2>/dev/null || true
 
-    cat > "${AGENT_PLIST}" <<'EOF'
+    # Preserve Launch at Login opt-out or SMAppService migration on reinstalls:
+    # only install/refresh the legacy LaunchAgent on fresh installs or if already present.
+    if [[ "${EXISTING_INSTALL}" == false || -f "${AGENT_PLIST}" ]]; then
+        echo "==> Installing LaunchAgent for user ${REAL_USER} (${AGENT_PLIST})..."
+        mkdir -p "${AGENTS_DIR}"
+        chown "${REAL_USER}:${REAL_GROUP}" "${AGENTS_DIR}"
+
+        cat > "${AGENT_PLIST}" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -197,15 +240,17 @@ if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" && -d "${REAL_HOME}" ]]; then
 </dict>
 </plist>
 EOF
-    chown "${REAL_USER}:${REAL_GROUP}" "${AGENT_PLIST}"
-    chmod 0644 "${AGENT_PLIST}"
+        chown "${REAL_USER}:${REAL_GROUP}" "${AGENT_PLIST}"
+        chmod 0644 "${AGENT_PLIST}"
 
-    echo "==> Loading VoltGuard menu bar app for ${REAL_USER} (uid ${REAL_UID})..."
-    pkill -u "${REAL_UID}" -x VoltGuardApp 2>/dev/null || true
-    launchctl bootout "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null || true
-    sleep 0.3
-    if ! launchctl bootstrap "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null; then
-        echo "    (GUI launchd bootstrap skipped or unavailable; launching app via open as ${REAL_USER})"
+        launchctl bootout "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null || true
+        sleep 0.3
+        if ! launchctl bootstrap "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null; then
+            echo "    (GUI launchd bootstrap skipped or unavailable; launching app via open as ${REAL_USER})"
+            sudo -u "${REAL_USER}" open -a "${APP_BUNDLE}" 2>/dev/null || true
+        fi
+    else
+        echo "    (Preserving user's Launch at Login preference; launching /Applications/VoltGuard.app)"
         sudo -u "${REAL_USER}" open -a "${APP_BUNDLE}" 2>/dev/null || true
     fi
 else

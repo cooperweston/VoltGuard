@@ -2,353 +2,340 @@ import SwiftUI
 import VoltGuardCore
 
 struct PowerFlowHeaderView: View {
-    @ObservedObject var viewModel: VoltGuardViewModel
+    @ObservedObject var model: HeaderDisplayModel
+    let viewModel: VoltGuardViewModel
 
-    private var tempColor: Color {
-        let temp = viewModel.telemetry.temperatureC
-        if temp >= viewModel.config.heatProtectionMaxTempC { return .red }
-        if temp >= viewModel.config.heatProtectionMaxTempC - 3.0 { return .orange }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var s: HeaderDisplayModel.Snapshot { model.snapshot }
+
+    private var plainPrimaryStatus: String {
+        if !s.limitEnabled {
+            return s.isCharging ? "Charging (VoltGuard off)" : (s.externalConnected ? "Power adapter connected" : "Running on battery")
+        }
+        switch s.mode {
+        case .disabled:
+            return "VoltGuard off"
+        case .onBattery:
+            return "Running on battery"
+        case .charging:
+            return "Charging to \(s.chargeLimitUI)%"
+        case .holdingOnAC:
+            return "Charging on hold at \(s.chargeLimitUI)%"
+        case .sailing:
+            return "Charging resumes at \(s.sailingLowerBound)%"
+        case .pausedOnAC:
+            return "Charging paused"
+        case .topUp:
+            return s.fullyCharged || s.uiSoc >= 100 ? "Fully charged (100%)" : "Charging to 100%"
+        case .heatProtected:
+            return "Paused until battery cools"
+        case .discharging:
+            return "Discharging battery"
+        case .dischargingManualNeeded:
+            return "Unplug to discharge"
+        case .calibrating:
+            return "Calibrating battery"
+        }
+    }
+
+    private var secondaryDetailLine: String? {
+        var parts: [String] = []
+
+        if s.mode == .charging, let mins = s.estimatedMinutesToLimit, let fmt = VoltGuardFormatters.timeRemaining(mins) {
+            parts.append("\(fmt) to \(s.chargeLimitUI)%")
+        } else if s.mode == .topUp, s.isCharging, let fmt = VoltGuardFormatters.timeRemaining(s.systemTimeRemainingMin) {
+            parts.append("\(fmt) until full")
+        } else if !s.externalConnected, let fmt = VoltGuardFormatters.timeRemaining(s.systemTimeRemainingMin) {
+            parts.append("\(fmt) remaining")
+        }
+
+        if s.externalConnected {
+            if s.adapterRatedWatts > 0 {
+                parts.append("Power adapter (\(s.adapterRatedWatts) W)")
+            } else {
+                parts.append("Power adapter")
+            }
+        }
+
+        return parts.isEmpty ? nil : parts.joined(separator: "  ")
+    }
+
+    private var temperatureTint: Color {
+        if s.heatProtectionEnabled && s.temperatureC >= s.heatMaxTempC { return VoltGuardColors.red }
+        if s.heatProtectionEnabled && s.temperatureC >= s.heatMaxTempC - 3.0 { return VoltGuardColors.amber }
         return .secondary
     }
 
-    private var isBatteryBypassed: Bool {
-        let t = viewModel.telemetry
-        return viewModel.isConnected && t.externalConnected && !t.isCharging && abs(t.batteryPowerWatts) < 1.0
+    private var batteryFlowText: String {
+        if s.externalConnected && !s.isCharging && abs(s.batteryPowerWatts) < 0.3 {
+            return "Wall Power"
+        }
+        return VoltGuardFormatters.watts(s.batteryPowerWatts, signed: true)
+    }
+
+    private var batteryFlowTint: Color {
+        if s.batteryPowerWatts > 0.3 { return VoltGuardColors.green }
+        if s.batteryPowerWatts < -0.3 { return VoltGuardColors.amber }
+        return .secondary
     }
 
     var body: some View {
-        VStack(spacing: 9) {
-            // Top bar: App title + Live mode badge + refresh
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bolt.shield.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(viewModel.isConnected ? viewModel.mode.accentColor : .secondary)
-                    Text("VoltGuard")
-                        .font(.system(size: 15, weight: .bold))
+        VStack(alignment: .leading, spacing: 10) {
+            // Top bar: Function title ("Battery") + subtle spinner + master switch
+            HStack(alignment: .center, spacing: 8) {
+                Text("Battery")
+                    .font(.headline)
+
+                if model.isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("Updating status")
+                } else if case .reconnecting = s.connectionState {
+                    Text("Reconnecting…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                if viewModel.isConnected {
-                    ModeBadgePill(
-                        text: viewModel.mode.shortBadgeTitle,
-                        color: viewModel.mode.accentColor
+                if s.connectionState.isConnected {
+                    Toggle(
+                        "Enable VoltGuard",
+                        isOn: Binding(
+                            get: { s.limitEnabled },
+                            set: { viewModel.setEnabled($0) }
+                        )
                     )
-                } else {
-                    ModeBadgePill(
-                        text: "Daemon Offline",
-                        color: .red,
-                        icon: "exclamationmark.triangle.fill"
-                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("Enable VoltGuard charge limiter")
                 }
-
-                Button {
-                    viewModel.refreshNow()
-                } label: {
-                    if viewModel.isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.7)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-                .frame(width: 20, height: 20)
-                .help("Refresh status")
             }
 
-            // Offline Banner
-            if !viewModel.isConnected {
-                offlineBanner
-            } else {
-                // Big SoC Readout + Temperature Pill + SoC Gauge
-                VStack(spacing: 7) {
-                    HStack(alignment: .firstTextBaseline) {
-                        HStack(alignment: .lastTextBaseline, spacing: 6) {
-                            Text("\(viewModel.telemetry.uiSoc)%")
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                                .monospacedDigit()
+            // Hero battery percentage + plain-language status + temperature + battery gauge + live power flow
+            if s.connectionState.isConnected {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(s.hasSocReading ? VoltGuardFormatters.percent(s.uiSoc) : "--")
+                            .font(.system(.largeTitle, design: .default).weight(.semibold))
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText())
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Raw \(viewModel.telemetry.rawSoc)% • SMC BCLM \(bclmDisplayText)")
-                                    .font(.system(size: 10.5, weight: .medium))
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Image(systemName: statusSymbolName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(s.mode.statusTint)
+                                    .accessibilityHidden(true)
+                                Text(plainPrimaryStatus)
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if let detail = secondaryDetailLine {
+                                Text(detail)
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                                if let statusNote = nonEmptyStatusNote {
-                                    Text(statusNote)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
+                                    .lineLimit(1)
                             }
                         }
 
-                        Spacer()
+                        Spacer(minLength: 4)
 
-                        // Temperature Pill
-                        HStack(spacing: 4) {
-                            Image(systemName: "thermometer.medium")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(VoltGuardFormatters.tempC(viewModel.telemetry.temperatureC))
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .monospacedDigit()
+                        if s.hasTemperatureReading {
+                            HStack(spacing: 3) {
+                                Image(systemName: "thermometer.medium")
+                                    .font(.caption2.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text(VoltGuardFormatters.temperature(s.temperatureC))
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
+                            }
+                            .foregroundStyle(temperatureTint)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(temperatureTint.opacity(0.12))
+                            )
+                            .accessibilityLabel("Battery temperature")
+                            .accessibilityValue(VoltGuardFormatters.temperature(s.temperatureC))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .foregroundStyle(tempColor)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(tempColor.opacity(0.12))
-                        )
                     }
 
-                    // Battery fill gauge with charge limit marker
-                    socGaugeBar
+                    AppleBatteryBar(
+                        fraction: s.hasSocReading ? Double(s.uiSoc) / 100.0 : 0,
+                        tint: s.mode.batteryBarTint,
+                        height: 8,
+                        limitFraction: (s.limitEnabled && s.chargeLimitUI < 100)
+                            ? Double(s.chargeLimitUI) / 100.0
+                            : nil,
+                        sailingLowerFraction: (s.limitEnabled && s.sailingModeEnabled && s.chargeLimitUI < 100)
+                            ? Double(s.sailingLowerBound) / 100.0
+                            : nil,
+                        accessibilityTitle: "Battery charge",
+                        accessibilityText: s.hasSocReading
+                            ? "\(s.uiSoc) percent, \(plainPrimaryStatus)"
+                            : "Unavailable"
+                    )
 
-                    // Visual Power Flow Strip
-                    powerFlowStrip
+                    liveTelemetryStrip
                 }
             }
 
-            // Transient notice / error bar
-            if let banner = viewModel.statusBannerMessage {
-                noticeStrip(text: banner, color: .green, icon: "checkmark.circle.fill")
-            } else if viewModel.isConnected, let err = viewModel.errorMessage {
-                noticeStrip(text: err, color: .orange, icon: "exclamationmark.circle.fill")
+            // Persistent hardware write failure banner (honest SMC error propagation)
+            if s.connectionState.isConnected, let hwErr = s.lastHardwareError {
+                inlineNotice(
+                    text: "Could not apply SMC change: \(hwErr)",
+                    tint: VoltGuardColors.red,
+                    icon: "exclamationmark.triangle.fill",
+                    dismissible: false
+                )
+            }
+
+            // Transient notice or command error
+            if let banner = model.statusBannerMessage {
+                inlineNotice(text: banner, tint: VoltGuardColors.green, icon: "checkmark.circle.fill", dismissible: true)
+            } else if s.connectionState.isConnected, let err = model.errorMessage {
+                inlineNotice(text: err, tint: VoltGuardColors.amber, icon: "exclamationmark.circle.fill", dismissible: true)
             }
         }
     }
 
-    private var bclmDisplayText: String {
-        if let live = viewModel.telemetry.smcBclm {
-            return "\(live)"
-        }
-        if let target = viewModel.status?.targetBclm {
-            return "\(target)"
-        }
-        return "--"
-    }
+    private var liveTelemetryStrip: some View {
+        AppleGroupSurface(padding: 9) {
+            VStack(spacing: 7) {
+                HStack(spacing: 0) {
+                    powerFlowMetric(
+                        title: "Adapter",
+                        value: s.externalConnected ? VoltGuardFormatters.watts(s.adapterPowerWatts) : "Unplugged",
+                        symbol: "powerplug.fill",
+                        tint: s.externalConnected ? .primary : .secondary
+                    )
+                    Divider()
+                        .frame(height: 24)
+                    powerFlowMetric(
+                        title: "System",
+                        value: VoltGuardFormatters.watts(s.systemPowerWatts),
+                        symbol: "laptopcomputer",
+                        tint: .primary
+                    )
+                    Divider()
+                        .frame(height: 24)
+                    powerFlowMetric(
+                        title: "Battery",
+                        value: batteryFlowText,
+                        symbol: s.batteryPowerWatts > 0.3 ? "bolt.fill" : "battery.75percent",
+                        tint: batteryFlowTint
+                    )
+                }
 
-    private var nonEmptyStatusNote: String? {
-        guard let note = viewModel.status?.statusNote.trimmingCharacters(in: .whitespacesAndNewlines),
-              !note.isEmpty else {
-            return nil
-        }
-        return note
-    }
+                Divider()
 
-    private var socGaugeBar: some View {
-        GeometryReader { geo in
-            let socFraction = max(0, min(1, Double(viewModel.telemetry.uiSoc) / 100.0))
-            let limitFraction = max(0, min(1, Double(viewModel.config.chargeLimitUI) / 100.0))
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Text("Raw \(VoltGuardFormatters.percent(s.rawSoc))")
+                        Text("BCLM \(s.liveBclm.map(String.init) ?? "--")")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
 
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
+                    Spacer(minLength: 4)
 
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(viewModel.mode.accentColor.gradient)
-                    .frame(width: max(4, geo.size.width * socFraction))
-
-                if viewModel.config.enabled && viewModel.config.chargeLimitUI < 100 {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.7))
-                        .frame(width: 2, height: 10)
-                        .offset(x: max(0, min(geo.size.width - 2, geo.size.width * limitFraction - 1)))
+                    HStack(spacing: 8) {
+                        if s.designCapacityMah > 0 {
+                            Text("Health \(VoltGuardFormatters.percentOneDecimal(min(100.0, max(0.0, s.healthPercent))))")
+                        }
+                        if s.cycleCount > 0 {
+                            Text("\(s.cycleCount) cycles")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 }
             }
         }
-        .frame(height: 7)
     }
 
-    private var powerFlowStrip: some View {
-        let t = viewModel.telemetry
-        let adapterSubtitle: String = {
-            if !t.externalConnected { return "Unplugged" }
-            if t.adapterRatedWatts > 0 { return "\(t.adapterRatedWatts)W PD" }
-            return "Connected"
-        }()
-
-        let batterySubtitle: String = {
-            if isBatteryBypassed { return "Bypassed" }
-            if t.batteryPowerWatts > 0.3 { return "Charging" }
-            if t.batteryPowerWatts < -0.3 { return "Discharging" }
-            return "Idle"
-        }()
-
-        let batteryColor: Color = {
-            if isBatteryBypassed { return .green }
-            if t.batteryPowerWatts > 0.3 { return .blue }
-            if t.batteryPowerWatts < -0.3 { return .orange }
-            return .secondary
-        }()
-
-        return HStack(spacing: 6) {
-            powerNode(
-                icon: t.externalConnected ? "powerplug.fill" : "powerplug",
-                title: "Adapter",
-                value: t.externalConnected ? VoltGuardFormatters.watts(t.adapterPowerWatts) : "0.0 W",
-                subtitle: adapterSubtitle,
-                tint: t.externalConnected ? .blue : .secondary
-            )
-
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(t.externalConnected ? Color.blue.opacity(0.8) : Color.secondary.opacity(0.35))
-
-            powerNode(
-                icon: "laptopcomputer",
-                title: "System",
-                value: VoltGuardFormatters.watts(t.systemPowerWatts),
-                subtitle: "Load",
-                tint: .primary
-            )
-
-            Image(systemName: batteryFlowArrow)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(batteryColor.opacity(0.85))
-
-            powerNode(
-                icon: isBatteryBypassed ? "checkmark.shield.fill" : "battery.75percent",
-                title: "Battery",
-                value: VoltGuardFormatters.watts(t.batteryPowerWatts, signed: true),
-                subtitle: batterySubtitle,
-                tint: batteryColor,
-                highlighted: isBatteryBypassed
-            )
-        }
-    }
-
-    private var batteryFlowArrow: String {
-        let w = viewModel.telemetry.batteryPowerWatts
-        if isBatteryBypassed { return "minus" }
-        if w > 0.3 { return "arrow.right" }
-        if w < -0.3 { return "arrow.left" }
-        return "minus"
-    }
-
-    private func powerNode(
-        icon: String,
-        title: String,
-        value: String,
-        subtitle: String,
-        tint: Color,
-        highlighted: Bool = false
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(tint)
+    private func powerFlowMetric(title: String, value: String, symbol: String, tint: Color) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
             Text(value)
-                .font(.system(size: 12, weight: .bold))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
                 .monospacedDigit()
-                .foregroundStyle(highlighted ? tint : .primary)
                 .lineLimit(1)
-            Text(subtitle)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(highlighted ? tint : .secondary)
-                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(highlighted ? tint.opacity(0.10) : Color(nsColor: .controlBackgroundColor).opacity(0.7))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(highlighted ? tint.opacity(0.35) : Color.primary.opacity(0.07), lineWidth: 1)
-        )
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 
-    private var offlineBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "bolt.trianglebadge.exclamationmark.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.red)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("voltguardd Daemon Not Running")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("Install and start the privileged helper daemon to read telemetry and control SMC charging limits:")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            HStack {
-                Text("sudo ./scripts/install.sh")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
-                    )
-                    .textSelection(.enabled)
-
-                Spacer()
-
-                Button("Retry") {
-                    viewModel.refreshNow()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-
-            if let err = viewModel.errorMessage {
-                Text(err)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
+    private var statusSymbolName: String {
+        switch s.mode {
+        case .charging, .topUp: return "bolt.fill"
+        case .holdingOnAC: return "powerplug.fill"
+        case .sailing: return "wind"
+        case .pausedOnAC: return "pause.circle.fill"
+        case .heatProtected: return "flame.fill"
+        case .dischargingManualNeeded: return "exclamationmark.triangle.fill"
+        case .discharging: return "arrow.down.circle.fill"
+        case .calibrating: return "dial.medium.fill"
+        case .onBattery: return "battery.75percent"
+        case .disabled: return "bolt.slash"
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.red.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.red.opacity(0.25), lineWidth: 1)
-        )
     }
 
-    private func noticeStrip(text: String, color: Color, icon: String) -> some View {
-        HStack(spacing: 6) {
+    private func inlineNotice(text: String, tint: Color, icon: String, dismissible: Bool) -> some View {
+        HStack(alignment: .top, spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 11))
-                .foregroundStyle(color)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
             Text(text)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.caption)
                 .foregroundStyle(.primary)
-                .lineLimit(2)
-            Spacer()
-            Button {
-                viewModel.dismissNotices()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if dismissible {
+                Button {
+                    viewModel.dismissNotices()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss notice")
+                .help("Dismiss")
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(color.opacity(0.12))
+                .fill(tint.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(tint.opacity(0.28), lineWidth: 0.5)
+                )
         )
     }
 }

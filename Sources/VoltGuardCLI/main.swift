@@ -16,7 +16,8 @@ private func printHelp() {
       voltguard limit <20-100>                         Set battery charge limit (%)
       voltguard topup [on|off]                         Temporarily charge to 100%
       voltguard pause [on|off]                         Pause charging now and run on wall power
-      voltguard sail [on|off] [--diff <2-40>]          Configure Sailing Mode hysteresis
+      voltguard sail [on|off] [--resume <20-95> | --diff <5-80>]
+                                                       Configure Charge Window (Sailing Mode) resume threshold
       voltguard heat [on|off] [--max <C>] [--resume <C>]
                                                        Configure Heat Protection thresholds
       voltguard discharge <15-95 | off>                Force discharge to target SoC (or stop)
@@ -55,7 +56,11 @@ private func formatTimeRemaining(_ minutes: Int?) -> String {
 }
 
 private func printTelemetrySection(_ t: BatteryTelemetry) {
-    print("  Charge         : UI \(t.uiSoc)% | Raw \(t.rawSoc)% (\(t.currentCapacityMah) / \(t.maxCapacityMah) mAh)")
+    if t.hasSocReading {
+        print("  Charge         : UI \(t.uiSoc)% | Raw \(t.rawSoc)% (\(t.currentCapacityMah) / \(t.maxCapacityMah) mAh)")
+    } else {
+        print("  Charge         : Unavailable")
+    }
     let powerSource = t.externalConnected ? "AC Adapter" : "Battery"
     let chargeState: String
     if t.fullyCharged {
@@ -81,7 +86,11 @@ private func printTelemetrySection(_ t: BatteryTelemetry) {
     print(String(format: "                   System %.1fW | Battery %+.1fW (%.2fV, %+dmA)",
                  t.systemPowerWatts, t.batteryPowerWatts, Double(t.voltageMv) / 1000.0, t.amperageMa))
 
-    print(String(format: "  Temperature    : %.1f °C", t.temperatureC))
+    if t.hasTemperatureReading {
+        print(String(format: "  Temperature    : %.1f °C", t.temperatureC))
+    } else {
+        print("  Temperature    : Unavailable")
+    }
     if !t.cellVoltagesMv.isEmpty {
         let cells = t.cellVoltagesMv.map { "\($0)mV" }.joined(separator: ", ")
         print("  Cell Voltages  : [\(cells)] (delta \(t.cellDeltaMv)mV)")
@@ -104,6 +113,9 @@ private func printDaemonStatus(_ status: DaemonStatus) {
     if !status.statusNote.isEmpty {
         print("  Status Note    : \(status.statusNote)")
     }
+    if let hwErr = status.lastHardwareError {
+        print("  Hardware Error : \(hwErr)")
+    }
     print("------------------------------------------------------------")
     printTelemetrySection(t)
     print("------------------------------------------------------------")
@@ -115,7 +127,7 @@ private func printDaemonStatus(_ status: DaemonStatus) {
     var features: [String] = []
     if c.sailingModeEnabled {
         let sailState = status.sailingHolding ? "HOLDING" : "ready"
-        features.append("Sailing (diff \(c.sailingDifference)%, \(sailState))")
+        features.append("Sailing (resume \(c.sailingLowerBound())%, \(sailState))")
     }
     if c.heatProtectionEnabled {
         let heatState = status.heatPaused ? "PAUSED" : "armed"
@@ -145,7 +157,7 @@ private func printDaemonStatus(_ status: DaemonStatus) {
 private func printJSON<T: Encodable>(_ value: T) {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    encoder.dateEncodingStrategy = .iso8601
+    encoder.dateEncodingStrategy = VoltGuardCodec.makeFastDateEncodingStrategy()
     if let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) {
         print(text)
     } else {
@@ -166,9 +178,8 @@ private func parseBoolToggle(_ raw: String) -> Bool? {
 }
 
 private func sendOrFail(_ command: IPCCommand) -> IPCResponse {
-    let client = VoltGuardIPCClient()
     do {
-        let response = try client.send(command)
+        let response = try VoltGuardIPCClient().send(command)
         if !response.ok {
             fputs("Error: \(response.error ?? "Daemon rejected command")\n", stderr)
             exit(1)
@@ -280,12 +291,24 @@ private func runPause(args: [String]) -> Int32 {
 private func runSail(args: [String]) -> Int32 {
     var toggle: Bool?
     var diff: Int?
+    var resumeAt: Int?
     var i = 0
     while i < args.count {
         let arg = args[i]
-        if arg == "--diff" {
-            guard i + 1 < args.count, let val = Int(args[i + 1]), (2...40).contains(val) else {
-                fputs("Error: --diff requires an integer between 2 and 40.\n", stderr)
+        if arg == "--resume" {
+            guard i + 1 < args.count,
+                  let val = Int(args[i + 1]),
+                  VoltGuardConfig.Limits.sailingLowerBoundRange.contains(val) else {
+                fputs("Error: --resume requires an integer between \(VoltGuardConfig.Limits.sailingLowerBoundRange.lowerBound) and \(VoltGuardConfig.Limits.sailingLowerBoundRange.upperBound).\n", stderr)
+                return 2
+            }
+            resumeAt = val
+            i += 2
+        } else if arg == "--diff" {
+            guard i + 1 < args.count,
+                  let val = Int(args[i + 1]),
+                  VoltGuardConfig.Limits.sailingDifferenceRange.contains(val) else {
+                fputs("Error: --diff requires an integer between \(VoltGuardConfig.Limits.sailingDifferenceRange.lowerBound) and \(VoltGuardConfig.Limits.sailingDifferenceRange.upperBound).\n", stderr)
                 return 2
             }
             diff = val
@@ -294,29 +317,24 @@ private func runSail(args: [String]) -> Int32 {
             toggle = parsed
             i += 1
         } else {
-            fputs("Usage: voltguard sail [on|off] [--diff <2-40>]\n", stderr)
+            fputs("Usage: voltguard sail [on|off] [--resume <\(VoltGuardConfig.Limits.sailingLowerBoundRange.lowerBound)-\(VoltGuardConfig.Limits.sailingLowerBoundRange.upperBound)> | --diff <\(VoltGuardConfig.Limits.sailingDifferenceRange.lowerBound)-\(VoltGuardConfig.Limits.sailingDifferenceRange.upperBound)>]\n", stderr)
             return 2
         }
     }
 
-    let current = sendOrFail(.getStatus)
-    guard var config = current.status?.config else {
-        fputs("Error: Unable to fetch current configuration.\n", stderr)
-        return 1
+    if resumeAt != nil && diff != nil {
+        fputs("Error: specify either --resume or --diff, not both.\n", stderr)
+        return 2
     }
 
-    if let toggle {
-        config.sailingModeEnabled = toggle
-    } else if diff == nil {
-        config.sailingModeEnabled = true
-    }
-    if let diff {
-        config.sailingDifference = diff
-    }
-
-    let resp = sendOrFail(.updateConfig(config))
+    let patch = ConfigPatch(
+        sailingModeEnabled: toggle ?? ((diff == nil && resumeAt == nil) ? true : nil),
+        sailingDifference: diff,
+        sailingLowerBoundUI: resumeAt
+    )
+    let resp = sendOrFail(.patchConfig(patch))
     if let updated = resp.status?.config {
-        print("Sailing Mode: \(updated.sailingModeEnabled ? "ON" : "OFF") (difference: \(updated.sailingDifference)%)")
+        print("Sailing Mode: \(updated.sailingModeEnabled ? "ON" : "OFF") (resumes charging at \(updated.sailingLowerBound())%)")
     } else {
         print("Sailing Mode updated.")
     }
@@ -331,15 +349,15 @@ private func runHeat(args: [String]) -> Int32 {
     while i < args.count {
         let arg = args[i]
         if arg == "--max" {
-            guard i + 1 < args.count, let val = Double(args[i + 1]) else {
-                fputs("Error: --max requires a temperature in °C.\n", stderr)
+            guard i + 1 < args.count, let val = Double(args[i + 1]), val.isFinite else {
+                fputs("Error: --max requires a finite temperature in °C.\n", stderr)
                 return 2
             }
             maxTemp = val
             i += 2
         } else if arg == "--resume" {
-            guard i + 1 < args.count, let val = Double(args[i + 1]) else {
-                fputs("Error: --resume requires a temperature in °C.\n", stderr)
+            guard i + 1 < args.count, let val = Double(args[i + 1]), val.isFinite else {
+                fputs("Error: --resume requires a finite temperature in °C.\n", stderr)
                 return 2
             }
             resumeTemp = val
@@ -353,25 +371,12 @@ private func runHeat(args: [String]) -> Int32 {
         }
     }
 
-    let current = sendOrFail(.getStatus)
-    guard var config = current.status?.config else {
-        fputs("Error: Unable to fetch current configuration.\n", stderr)
-        return 1
-    }
-
-    if let toggle {
-        config.heatProtectionEnabled = toggle
-    } else if maxTemp == nil && resumeTemp == nil {
-        config.heatProtectionEnabled = true
-    }
-    if let maxTemp {
-        config.heatProtectionMaxTempC = maxTemp
-    }
-    if let resumeTemp {
-        config.heatProtectionResumeTempC = resumeTemp
-    }
-
-    let resp = sendOrFail(.updateConfig(config))
+    let patch = ConfigPatch(
+        heatProtectionEnabled: toggle ?? ((maxTemp == nil && resumeTemp == nil) ? true : nil),
+        heatProtectionMaxTempC: maxTemp,
+        heatProtectionResumeTempC: resumeTemp
+    )
+    let resp = sendOrFail(.patchConfig(patch))
     if let updated = resp.status?.config {
         print(String(format: "Heat Protection: %@ (max %.1f°C, resume %.1f°C)",
                      updated.heatProtectionEnabled ? "ON" : "OFF",
@@ -417,7 +422,7 @@ private func runCalibrate(args: [String]) -> Int32 {
 
     switch action {
     case "start":
-        var holdSeconds = 3600
+        var holdSeconds = VoltGuardConfig.Limits.defaultCalibrationHoldSeconds
         var i = 1
         while i < args.count {
             if args[i] == "--hold" {

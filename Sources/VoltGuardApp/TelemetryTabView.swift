@@ -1,280 +1,291 @@
 import SwiftUI
 import VoltGuardCore
 
+/// Native Battery Details pane inside the Settings window (`Form(.grouped)`).
+/// Displays accurate, source-honest telemetry with Apple Battery Health conventions.
 struct TelemetryTabView: View {
-    @ObservedObject var viewModel: VoltGuardViewModel
+    @ObservedObject var model: TelemetryDisplayModel
+    let viewModel: VoltGuardViewModel
 
-    private var t: BatteryTelemetry {
-        viewModel.telemetry
+    private var s: TelemetryDisplayModel.Snapshot { model.snapshot }
+    private var t: BatteryTelemetry { s.telemetry }
+
+    private var displayedHealthPercent: Double {
+        min(100.0, max(0.0, t.healthPercent))
+    }
+
+    private var batteryCondition: (label: String, tint: Color) {
+        if !t.isSampleValid || t.designCapacityMah <= 0 {
+            return ("Unavailable", .secondary)
+        }
+        if t.healthPercent >= 80 {
+            return ("Normal", VoltGuardColors.green)
+        }
+        return ("Service Recommended", VoltGuardColors.amber)
     }
 
     var body: some View {
-        VStack(spacing: 11) {
-            batteryHealthCard
-            cellBalanceCard
-            thermistorsCard
-            adapterCard
-            smcDiagnosticsCard
-        }
-    }
-
-    // MARK: - Battery Health & Capacity
-
-    private var batteryHealthCard: some View {
-        let healthColor: Color = t.healthPercent >= 80 ? .green : (t.healthPercent >= 70 ? .orange : .red)
         let voltageV = Double(t.voltageMv) / 1000.0
         let currentA = Double(t.amperageMa) / 1000.0
-
-        return VGCard {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    CardSectionHeader(title: "Battery Health & Capacity", systemImage: "heart.text.square.fill", tint: healthColor)
-                    Spacer()
-                    Text(String(format: "%.1f%%", t.healthPercent))
-                        .font(.system(size: 12.5, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(healthColor)
-                }
-
-                // Health bar
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                            .fill(Color.primary.opacity(0.08))
-                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                            .fill(healthColor.gradient)
-                            .frame(width: max(4, geo.size.width * max(0, min(1, t.healthPercent / 100.0))))
-                    }
-                }
-                .frame(height: 6)
-
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 7) {
-                    metricTile(label: "Current Capacity", value: "\(t.currentCapacityMah) mAh")
-                    metricTile(label: "Max / Design", value: "\(t.maxCapacityMah) / \(t.designCapacityMah) mAh")
-                    metricTile(label: "Cycle Count", value: "\(t.cycleCount) / \(t.designCycleCount)")
-                    metricTile(
-                        label: "Voltage / Current",
-                        value: String(format: "%.2f V • %+.2f A", voltageV, currentA)
-                    )
-                }
-
-                if let remaining = VoltGuardFormatters.timeRemaining(t.timeRemainingMin) {
-                    HStack {
-                        Text(t.isCharging ? "Est. Time to Target/Full" : "Est. Time Remaining")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(remaining)
-                            .font(.system(size: 11, weight: .semibold))
-                            .monospacedDigit()
-                    }
-                    .padding(.top, 2)
-                }
-            }
-        }
-    }
-
-    // MARK: - Cell Voltage Balance
-
-    private var cellBalanceCard: some View {
-        let delta = t.cellDeltaMv
-        let deltaColor: Color = delta < 50 ? .green : (delta <= 100 ? .orange : .red)
-        let labels = ["BC1V", "BC2V", "BC3V", "BC4V"]
-
-        return VGCard {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    CardSectionHeader(title: "Cell Voltage Balance", systemImage: "chart.bar.xaxis", tint: deltaColor)
-                    Spacer()
-                    ModeBadgePill(text: "Δ \(delta) mV", color: deltaColor)
-                }
-
-                if t.cellVoltagesMv.isEmpty {
-                    Text("Cell voltage sensors unavailable.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(spacing: 6) {
-                        ForEach(Array(t.cellVoltagesMv.enumerated()), id: \.offset) { idx, mv in
-                            let keyLabel = idx < labels.count ? labels[idx] : "Cell \(idx + 1)"
-                            // Li-Po per-cell range roughly 3000mV – 4350mV
-                            let frac = max(0.05, min(1.0, Double(mv - 3000) / 1350.0))
-
-                            HStack(spacing: 8) {
-                                Text("Cell \(idx + 1)")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .frame(width: 40, alignment: .leading)
-                                Text(keyLabel)
-                                    .font(.system(size: 9.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 34, alignment: .leading)
-
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .fill(Color.primary.opacity(0.08))
-                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .fill(deltaColor.opacity(0.85))
-                                            .frame(width: geo.size.width * frac)
-                                    }
-                                }
-                                .frame(height: 8)
-
-                                Text("\(mv) mV")
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .frame(width: 58, alignment: .trailing)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Thermistors
-
-    private var thermistorsCard: some View {
-        let sortedKeys = t.thermistorTempsC.keys.sorted()
-
-        return VGCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    CardSectionHeader(title: "Battery Thermistors", systemImage: "thermometer.high", tint: .orange)
-                    Spacer()
-                    Text("Avg \(VoltGuardFormatters.tempC(t.temperatureC))")
-                        .font(.system(size: 11, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-
-                if sortedKeys.isEmpty {
-                    Text("No individual thermistor sensors reported.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 7) {
-                        ForEach(sortedKeys, id: \.self) { key in
-                            let val = t.thermistorTempsC[key] ?? 0
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(key)
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                Text(VoltGuardFormatters.tempC(val))
-                                    .font(.system(size: 12, weight: .bold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(val >= viewModel.config.heatProtectionMaxTempC ? .red : .primary)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color.primary.opacity(0.05))
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Power Adapter
-
-    private var adapterCard: some View {
         let adapterV = Double(t.adapterVoltageMv) / 1000.0
         let adapterA = Double(t.adapterCurrentMa) / 1000.0
 
-        return VGCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    CardSectionHeader(title: "Power Adapter", systemImage: "powerplug.fill", tint: .blue)
-                    Spacer()
-                    Text(t.externalConnected ? "Connected" : "Unplugged")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(t.externalConnected ? .green : .secondary)
-                }
-
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 7) {
-                    metricTile(label: "Adapter", value: t.adapterName.isEmpty ? "None" : t.adapterName)
-                    metricTile(label: "Rated Power", value: t.adapterRatedWatts > 0 ? "\(t.adapterRatedWatts) W" : "--")
-                    metricTile(label: "Live DC-In", value: VoltGuardFormatters.watts(t.adapterPowerWatts))
-                    metricTile(
-                        label: "Negotiated V / A",
-                        value: t.externalConnected ? String(format: "%.2f V • %.2f A", adapterV, adapterA) : "--"
+        Form {
+            if s.isReadOnlyFallback {
+                Section {
+                    Label(
+                        "Showing local read-only battery metrics while the VoltGuard helper is unavailable.",
+                        systemImage: "info.circle.fill"
                     )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 }
             }
-        }
-    }
 
-    // MARK: - SMC Hardware Diagnostics
-
-    private var smcDiagnosticsCard: some View {
-        let cap = viewModel.status?.ch0jCapability ?? .unknown
-        let liveBclm = t.smcBclm.map { "\($0)" } ?? "N/A"
-        let targetBclm = viewModel.status.map { "\($0.targetBclm)" } ?? "--"
-        let ch0jVal = t.smcCh0j.map { "\($0)" } ?? "N/A"
-
-        return VGCard {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    CardSectionHeader(title: "SMC Hardware Diagnostics", systemImage: "cpu", tint: .indigo)
-                    Spacer()
-                    Button("Re-probe Hardware") {
-                        viewModel.probeHardware()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(!viewModel.isConnected || viewModel.isBusy)
+            // MARK: - Battery Health & Capacity
+            Section {
+                LabeledContent("Condition") {
+                    Text(batteryCondition.label)
+                        .foregroundStyle(batteryCondition.tint)
+                        .fontWeight(.medium)
                 }
 
-                VStack(spacing: 6) {
-                    diagRow(label: "SMC BCLM (Live / Target)", value: "\(liveBclm) / \(targetBclm)")
-                    HStack {
-                        Text("CH0J Capability")
-                            .font(.system(size: 11))
+                LabeledContent("Maximum capacity") {
+                    if t.designCapacityMah > 0 {
+                        Text(VoltGuardFormatters.percentOneDecimal(displayedHealthPercent))
+                            .monospacedDigit()
+                            .fontWeight(.semibold)
+                    } else {
+                        Text("Unavailable")
                             .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(cap.displayLabel) (raw \(ch0jVal))")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(cap.tintColor)
                     }
-                    diagRow(
-                        label: "Daemon Version & PID",
-                        value: viewModel.status.map { "v\($0.daemonVersion) • PID \($0.daemonPid)" } ?? "Offline"
-                    )
-                    diagRow(
-                        label: "Daemon Uptime",
-                        value: viewModel.status.map { VoltGuardFormatters.uptime($0.uptimeSeconds) } ?? "--"
-                    )
                 }
+
+                if t.designCapacityMah > 0 {
+                    AppleBatteryBar(
+                        fraction: displayedHealthPercent / 100.0,
+                        tint: batteryCondition.tint,
+                        height: 6,
+                        accessibilityTitle: "Maximum battery capacity",
+                        accessibilityText: "\(VoltGuardFormatters.percentOneDecimal(displayedHealthPercent)), \(batteryCondition.label)"
+                    )
+                    .padding(.vertical, 2)
+                }
+
+                LabeledContent("Current charge") {
+                    Text(t.hasSocReading ? "\(t.uiSoc)% (\(t.currentCapacityMah) mAh)" : "Unavailable")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Full charge / design capacity") {
+                    if t.designCapacityMah > 0 {
+                        Text("\(t.maxCapacityMah) / \(t.designCapacityMah) mAh")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Unavailable")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                LabeledContent("Cycle count") {
+                    let suffix = t.designCycleCountReported ? " / \(t.designCycleCount)" : " (typical max \(t.designCycleCount))"
+                    Text("\(t.cycleCount)\(suffix)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Voltage") {
+                    Text("\(VoltGuardFormatters.twoDecimal(voltageV)) V")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Current") {
+                    Text("\(VoltGuardFormatters.twoDecimal(currentA, signed: true)) A")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                timeEstimateRow
+            } header: {
+                Text("Battery Health & Capacity")
+            }
+
+            // MARK: - Live Power Flow
+            Section {
+                LabeledContent("Power adapter") {
+                    if t.externalConnected {
+                        let name = t.adapterName.isEmpty || t.adapterName == "None" ? "Connected" : t.adapterName
+                        Text(t.adapterRatedWatts > 0 ? "\(name) (\(t.adapterRatedWatts) W)" : name)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Unplugged")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                LabeledContent("Adapter input") {
+                    Text(t.externalConnected ? VoltGuardFormatters.watts(t.adapterPowerWatts) : VoltGuardFormatters.watts(0))
+                        .monospacedDigit()
+                }
+
+                if t.externalConnected && t.adapterVoltageMv > 0 {
+                    LabeledContent("Adapter voltage / current") {
+                        Text("\(VoltGuardFormatters.twoDecimal(adapterV)) V, \(VoltGuardFormatters.twoDecimal(adapterA)) A")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                LabeledContent("System load") {
+                    Text(VoltGuardFormatters.watts(t.systemPowerWatts))
+                        .monospacedDigit()
+                }
+
+                LabeledContent("Battery power") {
+                    HStack(spacing: 6) {
+                        Text(VoltGuardFormatters.watts(t.batteryPowerWatts, signed: true))
+                            .monospacedDigit()
+                        Text("(\(batteryFlowStateLabel))")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Power Flow")
+            }
+
+            // MARK: - Cell Voltage Balance
+            Section {
+                if t.cellVoltagesMv.isEmpty {
+                    Text("Cell voltage sensors unavailable.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    let meanMv: Double = Double(t.cellVoltagesMv.reduce(0, +)) / Double(t.cellVoltagesMv.count)
+
+                    if t.cellVoltagesMv.count >= 2 {
+                        let spreadColor: Color = t.cellDeltaMv < 50 ? VoltGuardColors.green : (t.cellDeltaMv <= 100 ? VoltGuardColors.amber : VoltGuardColors.red)
+                        let spreadText = t.cellDeltaMv < 50 ? "Balanced" : (t.cellDeltaMv <= 100 ? "Moderate spread" : "High spread")
+                        LabeledContent("Cell voltage spread") {
+                            Text("\(t.cellDeltaMv) mV (\(spreadText))")
+                                .monospacedDigit()
+                                .foregroundStyle(spreadColor)
+                        }
+                    }
+
+                    ForEach(Array(t.cellVoltagesMv.enumerated()), id: \.offset) { idx, mv in
+                        let devMv = Double(mv) - meanMv
+                        // Visualize deviation from mean across a ±50 mV centered scale so real imbalance is readable
+                        let normalized = max(0.05, min(1.0, 0.5 + (devMv / 100.0)))
+                        let label = t.cellSourceIsSMC ? "Cell \(idx + 1) (BC\(idx + 1)V)" : "Cell \(idx + 1)"
+
+                        LabeledContent(label) {
+                            HStack(spacing: 10) {
+                                AppleBatteryBar(
+                                    fraction: normalized,
+                                    tint: abs(devMv) < 25 ? VoltGuardColors.green : (abs(devMv) <= 50 ? VoltGuardColors.amber : VoltGuardColors.red),
+                                    height: 6,
+                                    limitFraction: 0.5,
+                                    accessibilityTitle: label,
+                                    accessibilityText: "\(mv) millivolts, \(Int(devMv.rounded())) millivolts from mean"
+                                )
+                                .frame(minWidth: 90, maxWidth: 150)
+
+                                Text("\(mv) mV")
+                                    .font(.callout.monospaced())
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Cell Voltage Balance")
+            } footer: {
+                if t.cellVoltagesMv.count >= 2 {
+                    Text("Bars show each cell’s deviation relative to the pack average (center marker).")
+                }
+            }
+
+            // MARK: - Battery Thermistors
+            Section {
+                let sortedKeys = t.thermistorTempsC.keys.sorted()
+
+                LabeledContent("Peak temperature") {
+                    if t.hasTemperatureReading {
+                        let isWarm = s.heatProtectionEnabled && t.temperatureC >= s.heatMaxTempC
+                        Text(VoltGuardFormatters.temperature(t.temperatureC))
+                            .monospacedDigit()
+                            .foregroundStyle(isWarm ? VoltGuardColors.amber : .primary)
+                            .fontWeight(isWarm ? .semibold : .regular)
+                    } else {
+                        Text("Unavailable")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !sortedKeys.isEmpty {
+                    let values = sortedKeys.compactMap { t.thermistorTempsC[$0] }
+                    let avgTemp = values.isEmpty ? t.temperatureC : values.reduce(0, +) / Double(values.count)
+
+                    LabeledContent("Average across sensors") {
+                        Text(VoltGuardFormatters.temperature(avgTemp))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ForEach(sortedKeys, id: \.self) { key in
+                        let val = t.thermistorTempsC[key] ?? 0
+                        LabeledContent(key) {
+                            Text(VoltGuardFormatters.temperature(val))
+                                .monospacedDigit()
+                                .foregroundStyle(s.heatProtectionEnabled && val >= s.heatMaxTempC ? VoltGuardColors.amber : .secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("Battery Thermistors")
+            } footer: {
+                if let updated = model.lastUpdatedAt {
+                    Text("Last updated \(updated.formatted(date: .omitted, time: .standard)).")
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var timeEstimateRow: some View {
+        if t.isCharging && s.limitEnabled && !s.topUpActive && s.chargeLimitUI < 100 {
+            if let mins = VoltGuardFormatters.estimatedMinutesToLimit(telemetry: t, limitUI: s.chargeLimitUI),
+               let formatted = VoltGuardFormatters.timeRemaining(mins) {
+                LabeledContent("Estimated time to \(s.chargeLimitUI)%") {
+                    Text(formatted)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            } else if let sysFmt = VoltGuardFormatters.timeRemaining(t.timeRemainingMin) {
+                LabeledContent("System estimate to 100%") {
+                    Text(sysFmt)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else if let sysFmt = VoltGuardFormatters.timeRemaining(t.timeRemainingMin) {
+            LabeledContent(t.isCharging ? "System estimate to 100%" : "Estimated time remaining") {
+                Text(sysFmt)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
-    private func metricTile(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 11.5, weight: .semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+    private var batteryFlowStateLabel: String {
+        if t.externalConnected && !t.isCharging && abs(t.batteryPowerWatts) < 1.0 {
+            return "Not charging"
         }
-    }
-
-    private func diagRow(label: String, value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-        }
+        if t.batteryPowerWatts > 0.3 { return "Charging" }
+        if t.batteryPowerWatts < -0.3 { return "Discharging" }
+        return "Idle"
     }
 }

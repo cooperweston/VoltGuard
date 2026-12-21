@@ -1,9 +1,11 @@
 import Foundation
 import IOKit
+import IOKit.ps
 import IOKit.pwr_mgt
 
-/// Watches macOS system sleep and wake events via IORegisterForSystemPower
-/// on a dedicated CFRunLoop thread.
+/// Watches macOS system sleep/wake events via `IORegisterForSystemPower`
+/// AND battery/AC power-source transitions via `IOPSNotificationCreateRunLoopSource`
+/// on a single dedicated CFRunLoop thread (zero polling overhead).
 final class PowerWatcher: @unchecked Sendable {
     private enum IOMessage {
         static let canSystemSleep: UInt32 = 0xE000_0270
@@ -14,6 +16,7 @@ final class PowerWatcher: @unchecked Sendable {
 
     private let onWillSleep: @Sendable () -> Void
     private let onWake: @Sendable () -> Void
+    private let onPowerSourceChanged: (@Sendable () -> Void)?
 
     private let lock = NSLock()
     private var rootPort: io_connect_t = 0
@@ -22,21 +25,37 @@ final class PowerWatcher: @unchecked Sendable {
     private var runLoop: CFRunLoop?
     private var thread: Thread?
     private var stopped = false
+    private var operational = false
+    private var startSemaphore: DispatchSemaphore?
+
+    var isOperational: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return operational
+    }
 
     init(
         onWillSleep: @escaping @Sendable () -> Void,
-        onWake: @escaping @Sendable () -> Void
+        onWake: @escaping @Sendable () -> Void,
+        onPowerSourceChanged: (@Sendable () -> Void)? = nil
     ) {
         self.onWillSleep = onWillSleep
         self.onWake = onWake
+        self.onPowerSourceChanged = onPowerSourceChanged
     }
 
-    func start() {
+    /// Starts the power watcher thread and waits (up to 2s) for sleep/wake registration readiness.
+    /// Returns `true` only if `IORegisterForSystemPower` succeeded and the run loop is active.
+    @discardableResult
+    func start() -> Bool {
         lock.lock()
         guard thread == nil && !stopped else {
+            let ready = operational
             lock.unlock()
-            return
+            return ready
         }
+        let sem = DispatchSemaphore(value: 0)
+        self.startSemaphore = sem
         let worker = Thread { [weak self] in
             self?.runLoopMain()
         }
@@ -44,6 +63,21 @@ final class PowerWatcher: @unchecked Sendable {
         self.thread = worker
         lock.unlock()
         worker.start()
+
+        _ = sem.wait(timeout: .now() + .seconds(2))
+        lock.lock()
+        let ready = operational
+        lock.unlock()
+        return ready
+    }
+
+    private func signalStartComplete(ready: Bool) {
+        lock.lock()
+        self.operational = ready
+        let sem = self.startSemaphore
+        self.startSemaphore = nil
+        lock.unlock()
+        sem?.signal()
     }
 
     func stop() {
@@ -71,6 +105,7 @@ final class PowerWatcher: @unchecked Sendable {
 
         guard port != 0, let notifyPortRef = localNotifyPort else {
             DaemonLogger.error("IORegisterForSystemPower failed; sleep/wake protection disabled.")
+            signalStartComplete(ready: false)
             return
         }
 
@@ -79,15 +114,33 @@ final class PowerWatcher: @unchecked Sendable {
             IODeregisterForSystemPower(&localNotifier)
             IONotificationPortDestroy(notifyPortRef)
             IOServiceClose(port)
+            signalStartComplete(ready: false)
             return
         }
         let runLoopSource = IONotificationPortGetRunLoopSource(notifyPortRef).takeUnretainedValue()
         CFRunLoopAddSource(currentRL, runLoopSource, .defaultMode)
 
+        // Also attach IOKit power-source change notification on this exact same CFRunLoop
+        let psSource: CFRunLoopSource? = IOPSNotificationCreateRunLoopSource(
+            powerSourceChangedCallback,
+            refCon
+        )?.takeRetainedValue()
+        if let psSource {
+            CFRunLoopAddSource(currentRL, psSource, .defaultMode)
+        }
+
         lock.lock()
         if stopped {
             lock.unlock()
-            cleanup(port: port, notifyPortRef: notifyPortRef, notifier: &localNotifier, runLoop: currentRL, source: runLoopSource)
+            signalStartComplete(ready: false)
+            cleanup(
+                port: port,
+                notifyPortRef: notifyPortRef,
+                notifier: &localNotifier,
+                runLoop: currentRL,
+                source: runLoopSource,
+                powerSourceRunLoopSource: psSource
+            )
             return
         }
         self.rootPort = port
@@ -96,7 +149,8 @@ final class PowerWatcher: @unchecked Sendable {
         self.runLoop = currentRL
         lock.unlock()
 
-        DaemonLogger.info("PowerWatcher registered for macOS sleep/wake notifications.")
+        signalStartComplete(ready: true)
+        DaemonLogger.info("PowerWatcher registered for macOS sleep/wake and power-source notifications.")
         CFRunLoopRun()
 
         lock.lock()
@@ -105,9 +159,17 @@ final class PowerWatcher: @unchecked Sendable {
         self.notifyPort = nil
         self.notifierObject = 0
         self.runLoop = nil
+        self.operational = false
         lock.unlock()
 
-        cleanup(port: port, notifyPortRef: notifyPortRef, notifier: &notifierToRelease, runLoop: currentRL, source: runLoopSource)
+        cleanup(
+            port: port,
+            notifyPortRef: notifyPortRef,
+            notifier: &notifierToRelease,
+            runLoop: currentRL,
+            source: runLoopSource,
+            powerSourceRunLoopSource: psSource
+        )
         DaemonLogger.info("PowerWatcher stopped.")
     }
 
@@ -116,8 +178,12 @@ final class PowerWatcher: @unchecked Sendable {
         notifyPortRef: IONotificationPortRef,
         notifier: inout io_object_t,
         runLoop: CFRunLoop,
-        source: CFRunLoopSource
+        source: CFRunLoopSource,
+        powerSourceRunLoopSource: CFRunLoopSource?
     ) {
+        if let psSource = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(runLoop, psSource, .defaultMode)
+        }
         CFRunLoopRemoveSource(runLoop, source, .defaultMode)
         IODeregisterForSystemPower(&notifier)
         IONotificationPortDestroy(notifyPortRef)
@@ -150,6 +216,10 @@ final class PowerWatcher: @unchecked Sendable {
             break
         }
     }
+
+    fileprivate func handlePowerSourceChanged() {
+        onPowerSourceChanged?()
+    }
 }
 
 private func powerNotificationCallback(
@@ -161,4 +231,10 @@ private func powerNotificationCallback(
     guard let refCon else { return }
     let watcher = Unmanaged<PowerWatcher>.fromOpaque(refCon).takeUnretainedValue()
     watcher.handlePowerMessage(messageType: messageType, messageArgument: messageArgument)
+}
+
+private func powerSourceChangedCallback(_ context: UnsafeMutableRawPointer?) {
+    guard let context else { return }
+    let watcher = Unmanaged<PowerWatcher>.fromOpaque(context).takeUnretainedValue()
+    watcher.handlePowerSourceChanged()
 }

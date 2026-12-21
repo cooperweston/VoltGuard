@@ -37,10 +37,20 @@ echo "==> Building VoltGuard release binaries..."
 (cd "${TMP_DIR}/VoltGuard" && swift build -c release)
 
 echo "==> Installing VoltGuard (administrator password may be requested)..."
-if [[ "${EUID}" -eq 0 ]]; then
-    "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build
-elif [[ -r /dev/tty ]]; then
-    sudo "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build </dev/tty
+if [[ -n "${VOLTGUARD_CODESIGN_IDENTITY:-}" ]]; then
+    if [[ "${EUID}" -eq 0 ]]; then
+        VOLTGUARD_CODESIGN_IDENTITY="${VOLTGUARD_CODESIGN_IDENTITY}" "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build
+    elif [[ -r /dev/tty ]]; then
+        sudo VOLTGUARD_CODESIGN_IDENTITY="${VOLTGUARD_CODESIGN_IDENTITY}" "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build </dev/tty
+    else
+        sudo VOLTGUARD_CODESIGN_IDENTITY="${VOLTGUARD_CODESIGN_IDENTITY}" "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build
+    fi
 else
-    sudo "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build
+    if [[ "${EUID}" -eq 0 ]]; then
+        "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build
+    elif [[ -r /dev/tty ]]; then
+        sudo "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build </dev/tty
+    else
+        sudo "${TMP_DIR}/VoltGuard/scripts/install.sh" --skip-build
+    fi
 fi

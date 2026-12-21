@@ -36,9 +36,14 @@ private func runProbeOnly() -> Int32 {
 private func runReset() -> Int32 {
     do {
         let smc = try SMCClient()
-        smc.resetToAppleDefaults()
-        let bclm = try? smc.readBCLM()
-        print("VoltGuard SMC reset complete: CH0J=0, BCLM=\(bclm.map(String.init) ?? "100")")
+        let cap = smc.probeCH0J()
+        let result = smc.resetToAppleDefaults(ch0jCapability: cap)
+        if !result.succeeded {
+            let errs = [result.bclmError, result.ch0jError].compactMap { $0 }.joined(separator: "; ")
+            fputs("voltguardd --reset failed: \(errs)\n", stderr)
+            return 1
+        }
+        print("VoltGuard SMC reset verified: CH0J=0, BCLM=100")
         return 0
     } catch {
         fputs("voltguardd --reset failed: \(error.localizedDescription)\n", stderr)
@@ -82,18 +87,17 @@ if let first = args.first {
     }
 }
 
+// Trap SIGINT and SIGTERM before hardware startup so termination signals can always run clean shutdown.
+signal(SIGINT, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+
 let service: DaemonService
 do {
     service = try DaemonService()
-    try service.start()
 } catch {
-    DaemonLogger.error("Fatal startup error: \(error.localizedDescription)")
+    DaemonLogger.error("Fatal initialization error: \(error.localizedDescription)")
     exit(1)
 }
-
-// Trap SIGINT and SIGTERM for clean shutdown (clears CH0J, releases IOPMAssertion, unlinks socket, preserves BCLM).
-signal(SIGINT, SIG_IGN)
-signal(SIGTERM, SIG_IGN)
 
 let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 sigIntSource.setEventHandler {
@@ -108,5 +112,13 @@ sigTermSource.setEventHandler {
     exit(0)
 }
 sigTermSource.resume()
+
+do {
+    try service.start()
+} catch {
+    DaemonLogger.error("Fatal startup error: \(error.localizedDescription)")
+    service.shutdown(reason: "startupFailure")
+    exit(1)
+}
 
 dispatchMain()

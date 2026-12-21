@@ -53,6 +53,10 @@ if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" ]]; then
         launchctl bootout "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null || true
         rm -f "${AGENT_PLIST}"
     fi
+    if [[ -x "/Applications/VoltGuard.app/Contents/MacOS/VoltGuardApp" ]]; then
+        echo "==> Unregistering Login Item (SMAppService) for ${REAL_USER}..."
+        sudo -u "${REAL_USER}" /Applications/VoltGuard.app/Contents/MacOS/VoltGuardApp --unregister-login-item 2>/dev/null || true
+    fi
 fi
 
 echo "==> Stopping VoltGuardApp if running..."
@@ -64,16 +68,25 @@ launchctl bootout system "${DAEMON_PLIST}" 2>/dev/null || true
 sleep 0.5
 pkill -x voltguardd 2>/dev/null || true
 
+SMC_RESET_OK=false
+SMC_RESET_SKIPPED=false
 if [[ -x /usr/local/bin/voltguardd ]]; then
     echo "==> Resetting SMC to Apple defaults (CH0J=0, BCLM=100)..."
-    /usr/local/bin/voltguardd --reset || echo "Warning: SMC reset returned non-zero status." >&2
+    if /usr/local/bin/voltguardd --reset; then
+        SMC_RESET_OK=true
+    else
+        echo "Warning: SMC reset returned non-zero status; retaining /usr/local/bin/voltguardd for recovery." >&2
+    fi
 else
+    SMC_RESET_SKIPPED=true
     echo "Warning: /usr/local/bin/voltguardd not found; skipped SMC reset." >&2
 fi
 
 echo "==> Removing installed files..."
 rm -f "${DAEMON_PLIST}"
-rm -f /usr/local/bin/voltguardd
+if [[ "${SMC_RESET_OK}" == true || "${SMC_RESET_SKIPPED}" == true ]]; then
+    rm -f /usr/local/bin/voltguardd
+fi
 rm -f /usr/local/bin/voltguard
 rm -rf /Applications/VoltGuard.app
 rm -f /var/run/voltguard.sock
@@ -87,4 +100,12 @@ else
 fi
 
 echo ""
-echo "==> VoltGuard has been uninstalled and SMC defaults restored (CH0J=0, BCLM=100)."
+if [[ "${SMC_RESET_OK}" == true ]]; then
+    echo "==> VoltGuard has been uninstalled and SMC defaults verified (CH0J=0, BCLM=100)."
+elif [[ "${SMC_RESET_SKIPPED}" == true ]]; then
+    echo "==> VoltGuard has been uninstalled (SMC reset was skipped because voltguardd was not present)."
+else
+    echo "==> VoltGuard files removed, EXCEPT /usr/local/bin/voltguardd was kept because SMC reset could not be verified." >&2
+    echo "    Run: sudo /usr/local/bin/voltguardd --reset" >&2
+    exit 1
+fi

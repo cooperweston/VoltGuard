@@ -1,280 +1,437 @@
 import SwiftUI
 import VoltGuardCore
 
+/// Native Schedules pane inside the Settings window supporting creation, editing,
+/// locale-aware formatting, next-occurrence previews, and Undo / confirmation deletion.
 struct SchedulesTabView: View {
-    @ObservedObject var viewModel: VoltGuardViewModel
+    @ObservedObject var model: ConfigDisplayModel
+    let viewModel: VoltGuardViewModel
 
-    @State private var isAddingSchedule = false
-    @State private var draftName: String = "Workday Limit"
-    @State private var draftTime: Date = Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()) ?? Date()
-    @State private var draftWeekdays: Set<Int> = [2, 3, 4, 5, 6]
-    @State private var draftAction: ScheduleAction = .setLimit
-    @State private var draftLimit: Double = 80
+    @State private var editorDraft: ScheduleDraft?
+    @State private var schedulePendingDelete: ChargeSchedule?
+    @State private var lastDeletedSchedule: ChargeSchedule?
+    @State private var isSavingDraft = false
+    @State private var saveErrorMessage: String?
+
+    fileprivate struct ScheduleDraft: Identifiable {
+        let id: UUID
+        let isEditingExisting: Bool
+        var name: String
+        var time: Date
+        var weekdays: Set<Int>
+        var action: ScheduleAction
+        var limitValue: Double
+        var holdMinutes: Int
+        var enabled: Bool
+
+        static func newDefault() -> ScheduleDraft {
+            let defaultTime = Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()) ?? Date()
+            return ScheduleDraft(
+                id: UUID(),
+                isEditingExisting: false,
+                name: "",
+                time: defaultTime,
+                weekdays: [2, 3, 4, 5, 6],
+                action: .setLimit,
+                limitValue: 80,
+                holdMinutes: 30,
+                enabled: true
+            )
+        }
+
+        static func from(_ schedule: ChargeSchedule) -> ScheduleDraft {
+            let time = Calendar.current.date(
+                bySettingHour: schedule.hour,
+                minute: schedule.minute,
+                second: 0,
+                of: Date()
+            ) ?? Date()
+            return ScheduleDraft(
+                id: schedule.id,
+                isEditingExisting: true,
+                name: schedule.name,
+                time: time,
+                weekdays: Set(schedule.weekdays),
+                action: schedule.action,
+                limitValue: Double(schedule.limitValue ?? 80),
+                holdMinutes: max(15, (schedule.holdDurationSeconds ?? VoltGuardConfig.Limits.defaultCalibrationHoldSeconds) / 60),
+                enabled: schedule.enabled
+            )
+        }
+
+        var effectiveName: String {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            switch action {
+            case .setLimit: return "Limit to \(Int(limitValue.rounded()))%"
+            case .topUp: return "Top Up to 100%"
+            case .startCalibration: return "Calibration"
+            case .enableSailing: return "Enable Charge Window"
+            case .disableSailing: return "Disable Charge Window"
+            }
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 11) {
-            // Header Bar
-            HStack {
-                CardSectionHeader(
-                    title: "Charge Schedules (\(viewModel.config.schedules.count))",
-                    systemImage: "calendar.badge.clock",
-                    tint: .blue
-                )
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isAddingSchedule.toggle()
-                    }
-                } label: {
-                    Label(isAddingSchedule ? "Cancel" : "Add Schedule", systemImage: isAddingSchedule ? "xmark" : "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!viewModel.isConnected)
-            }
-
-            if isAddingSchedule {
-                addScheduleForm
-            }
-
-            if viewModel.config.schedules.isEmpty {
-                emptyStateCard
-            } else {
-                ForEach(viewModel.config.schedules) { schedule in
-                    scheduleCard(schedule)
-                }
-            }
-        }
-    }
-
-    // MARK: - Inline Add Schedule Form
-
-    private var addScheduleForm: some View {
-        VGCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("New Schedule")
-                    .font(.system(size: 12, weight: .semibold))
-
-                TextField("Schedule Name", text: $draftName)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
-
-                HStack {
-                    Text("Time")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            if let deleted = lastDeletedSchedule {
+                HStack(spacing: 8) {
+                    Text("Deleted “\(deleted.name)”.")
+                        .font(.callout)
                     Spacer()
-                    DatePicker("Time", selection: $draftTime, displayedComponents: .hourAndMinute)
-                        .labelsHidden()
-                        .controlSize(.small)
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Repeat Days")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 5) {
-                        ForEach(VoltGuardFormatters.orderedWeekdays, id: \.weekday) { day in
-                            let selected = draftWeekdays.contains(day.weekday)
-                            Button {
-                                if selected {
-                                    if draftWeekdays.count > 1 {
-                                        draftWeekdays.remove(day.weekday)
-                                    }
-                                } else {
-                                    draftWeekdays.insert(day.weekday)
-                                }
-                            } label: {
-                                Text(day.short)
-                                    .font(.system(size: 11, weight: selected ? .bold : .medium))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .foregroundStyle(selected ? Color.white : Color.secondary)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(selected ? Color.accentColor : Color.primary.opacity(0.07))
-                                    )
+                    Button("Undo") {
+                        viewModel.upsertSchedule(deleted) { ok in
+                            if ok {
+                                lastDeletedSchedule = nil
                             }
-                            .buttonStyle(.plain)
-                            .help(day.full)
                         }
                     }
-                }
-
-                HStack {
-                    Text("Action")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("Action", selection: $draftAction) {
-                        ForEach(ScheduleAction.allCases, id: \.self) { action in
-                            Text(action.displayName).tag(action)
-                        }
-                    }
-                    .labelsHidden()
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(!model.isConnected)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.05))
+                Divider()
+            }
 
-                if draftAction == .setLimit {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Target Limit")
-                                .font(.system(size: 11.5))
+            Form {
+                if !model.config.enabled && !model.config.schedules.isEmpty {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(VoltGuardColors.amber)
+                                .accessibilityHidden(true)
+                            Text("VoltGuard is currently turned off. Schedules will run again once you enable VoltGuard.")
+                                .font(.callout)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text("\(Int(draftLimit.rounded()))%")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .monospacedDigit()
+                            Button("Turn On") {
+                                viewModel.setEnabled(true)
+                            }
+                            .controlSize(.small)
                         }
-                        Slider(value: $draftLimit, in: 20...100, step: 5)
                     }
                 }
 
-                HStack {
-                    Spacer()
-                    Button("Cancel") {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            isAddingSchedule = false
+                Section {
+                    if model.config.schedules.isEmpty {
+                        ContentUnavailableView {
+                            Label("No Schedules", systemImage: "calendar.badge.clock")
+                        } description: {
+                            Text("Automate charge limits, morning Top Ups to 100%, or Charge Window changes on a weekly schedule.")
+                        } actions: {
+                            Button("Add Schedule…") {
+                                editorDraft = .newDefault()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!model.isConnected)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    } else {
+                        ForEach(model.config.schedules) { schedule in
+                            scheduleRow(schedule)
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("Save Schedule") {
-                        saveDraftSchedule()
+                } header: {
+                    HStack {
+                        Text("Weekly Schedules")
+                        Spacer()
+                        Button {
+                            editorDraft = .newDefault()
+                        } label: {
+                            Label("Add Schedule…", systemImage: "plus")
+                        }
+                        .controlSize(.small)
+                        .disabled(!model.isConnected)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftWeekdays.isEmpty)
+                } footer: {
+                    Text("If your Mac is asleep during a scheduled limit or Charge Window change, VoltGuard catches up automatically on wake.")
                 }
             }
+            .formStyle(.grouped)
+        }
+        .sheet(item: $editorDraft) { draft in
+            ScheduleEditorSheet(
+                draft: draft,
+                isConnected: model.isConnected,
+                isSaving: isSavingDraft,
+                errorMessage: saveErrorMessage,
+                onCancel: {
+                    saveErrorMessage = nil
+                    editorDraft = nil
+                },
+                onSave: { finalDraft in
+                    saveDraft(finalDraft)
+                }
+            )
+        }
+        .confirmationDialog(
+            "Delete Schedule?",
+            isPresented: Binding(
+                get: { schedulePendingDelete != nil },
+                set: { if !$0 { schedulePendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = schedulePendingDelete {
+                Button("Delete “\(target.name)”", role: .destructive) {
+                    lastDeletedSchedule = target
+                    viewModel.deleteSchedule(id: target.id)
+                    schedulePendingDelete = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                schedulePendingDelete = nil
+            }
+        } message: {
+            Text("This schedule will stop running automatically. You can undo right after deleting.")
         }
     }
 
-    // MARK: - Schedule Item Card
+    private func scheduleRow(_ schedule: ChargeSchedule) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(VoltGuardFormatters.clockTime(hour: schedule.hour, minute: schedule.minute))
+                        .font(.headline)
+                        .monospacedDigit()
+                        .foregroundStyle(schedule.enabled ? .primary : .secondary)
 
-    private func scheduleCard(_ schedule: ChargeSchedule) -> some View {
-        VGCard(padding: 10) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(VoltGuardFormatters.clockTime(hour: schedule.hour, minute: schedule.minute))
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(schedule.enabled ? .primary : .secondary)
-                            Text(schedule.name)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(schedule.enabled ? .primary : .secondary)
-                                .lineLimit(1)
-                        }
-
-                        Text(actionSummary(for: schedule))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-
-                    Toggle(
-                        "Enable \(schedule.name)",
-                        isOn: Binding(
-                            get: { schedule.enabled },
-                            set: { _ in viewModel.toggleSchedule(id: schedule.id) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(!viewModel.isConnected)
-
-                    Button {
-                        viewModel.deleteSchedule(id: schedule.id)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Delete schedule")
-                    .disabled(!viewModel.isConnected)
+                    Text(schedule.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(schedule.enabled ? .primary : .secondary)
+                        .lineLimit(1)
                 }
 
-                // Weekday badges: M T W T F S S
-                HStack(spacing: 4) {
-                    ForEach(VoltGuardFormatters.orderedWeekdays, id: \.weekday) { day in
-                        let active = schedule.weekdays.contains(day.weekday)
-                        Text(day.short)
-                            .font(.system(size: 9.5, weight: active ? .bold : .medium))
-                            .frame(width: 20, height: 18)
-                            .foregroundStyle(
-                                active
-                                    ? (schedule.enabled ? Color.accentColor : Color.secondary)
-                                    : Color.secondary.opacity(0.45)
-                            )
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(active ? Color.accentColor.opacity(schedule.enabled ? 0.16 : 0.06) : Color.clear)
-                            )
+                HStack(spacing: 10) {
+                    Text(actionSummary(for: schedule))
+                    Text(VoltGuardFormatters.weekdaySummary(schedule.weekdays))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    if schedule.enabled, let next = VoltGuardFormatters.relativeScheduleSummary(for: schedule) {
+                        Text("Next: \(next)")
+                    }
+                    if let lastRun = VoltGuardFormatters.lastRunSummary(
+                        from: model.lastFiredScheduleOccurrences[schedule.id.uuidString]
+                    ) {
+                        Text("Last run: \(lastRun)")
                     }
                 }
+                .font(.caption)
+                .foregroundStyle(.tertiary)
             }
-        }
-    }
 
-    private var emptyStateCard: some View {
-        VGCard {
-            VStack(spacing: 8) {
-                Image(systemName: "calendar.badge.clock")
-                    .font(.system(size: 24))
-                    .foregroundStyle(.secondary.opacity(0.6))
-                Text("No Schedules Configured")
-                    .font(.system(size: 12.5, weight: .semibold))
-                Text("Automate charge limits, morning Top Ups to 100%, or monthly calibrations on a weekly schedule.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                if !isAddingSchedule {
-                    Button("Create First Schedule") {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            isAddingSchedule = true
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!viewModel.isConnected)
-                }
+            Spacer()
+
+            Toggle(
+                "Enable \(schedule.name)",
+                isOn: Binding(
+                    get: { schedule.enabled },
+                    set: { viewModel.toggleSchedule(id: schedule.id, enabled: $0) }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!model.isConnected)
+
+            Button("Edit") {
+                editorDraft = .from(schedule)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!model.isConnected)
+            .accessibilityLabel("Edit \(schedule.name)")
+
+            Button(role: .destructive) {
+                schedulePendingDelete = schedule
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .disabled(!model.isConnected)
+            .accessibilityLabel("Delete \(schedule.name)")
+            .help("Delete schedule")
         }
+        .padding(.vertical, 3)
     }
 
     private func actionSummary(for schedule: ChargeSchedule) -> String {
         switch schedule.action {
         case .setLimit:
-            let limit = schedule.limitValue ?? 80
-            return "Set Charge Limit → \(limit)%"
+            return "Charge limit \(schedule.limitValue ?? 80)%"
+        case .startCalibration:
+            let mins = (schedule.holdDurationSeconds ?? VoltGuardConfig.Limits.defaultCalibrationHoldSeconds) / 60
+            return "Calibration (\(mins)m holds)"
         default:
             return schedule.action.displayName
         }
     }
 
-    private func saveDraftSchedule() {
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: draftTime)
+    private func saveDraft(_ draft: ScheduleDraft) {
+        isSavingDraft = true
+        saveErrorMessage = nil
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: draft.time)
         let schedule = ChargeSchedule(
-            name: draftName.trimmingCharacters(in: .whitespacesAndNewlines),
-            enabled: true,
-            weekdays: Array(draftWeekdays).sorted(),
+            id: draft.id,
+            name: draft.effectiveName,
+            enabled: draft.enabled,
+            weekdays: Array(draft.weekdays).sorted(),
             hour: comps.hour ?? 8,
             minute: comps.minute ?? 0,
-            action: draftAction,
-            limitValue: draftAction == .setLimit ? Int(draftLimit.rounded()) : nil
+            action: draft.action,
+            limitValue: draft.action == .setLimit ? Int(draft.limitValue.rounded()) : nil,
+            holdDurationSeconds: draft.action == .startCalibration ? draft.holdMinutes * 60 : nil
         )
-        viewModel.addSchedule(schedule)
-        withAnimation(.easeInOut(duration: 0.18)) {
-            isAddingSchedule = false
+        viewModel.upsertSchedule(schedule) { ok in
+            isSavingDraft = false
+            if ok {
+                saveErrorMessage = nil
+                editorDraft = nil
+            } else {
+                saveErrorMessage = viewModel.headerModel.errorMessage ?? "Could not save schedule."
+            }
+        }
+    }
+}
+
+// MARK: - Reusable Create / Edit Schedule Sheet
+
+private struct ScheduleEditorSheet: View {
+    @State var draft: ScheduleDraftMirror
+    let isConnected: Bool
+    let isSaving: Bool
+    let errorMessage: String?
+    let onCancel: () -> Void
+    let onSave: (ScheduleDraftMirror) -> Void
+
+    private let holdOptions = [15, 30, 60]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    TextField("Name (optional)", text: $draft.name, prompt: Text(draft.placeholderName))
+
+                    DatePicker("Time", selection: $draft.time, displayedComponents: .hourAndMinute)
+
+                    Picker("Action", selection: $draft.action) {
+                        ForEach(ScheduleAction.allCases, id: \.self) { action in
+                            Text(action.displayName).tag(action)
+                        }
+                    }
+
+                    if draft.action == .setLimit {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Target charge limit")
+                                Spacer()
+                                Text("\(Int(draft.limitValue.rounded()))%")
+                                    .font(.body.weight(.semibold))
+                                    .monospacedDigit()
+                            }
+                            Slider(
+                                value: $draft.limitValue,
+                                in: Double(VoltGuardConfig.Limits.chargeLimitRange.lowerBound)...Double(VoltGuardConfig.Limits.chargeLimitRange.upperBound),
+                                step: 1
+                            )
+                            .accessibilityLabel("Scheduled charge limit")
+                            .accessibilityValue("\(Int(draft.limitValue.rounded())) percent")
+                        }
+                    } else if draft.action == .startCalibration {
+                        Picker("Hold duration", selection: $draft.holdMinutes) {
+                            ForEach(holdOptions, id: \.self) { mins in
+                                Text("\(mins) min").tag(mins)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                } header: {
+                    Text(draft.isEditingExisting ? "Edit Schedule" : "New Schedule")
+                }
+
+                Section {
+                    let weekdays = VoltGuardFormatters.orderedWeekdays()
+                    HStack(spacing: 6) {
+                        ForEach(weekdays) { day in
+                            let selected = draft.weekdays.contains(day.weekday)
+                            Button(day.short) {
+                                if selected {
+                                    if draft.weekdays.count > 1 {
+                                        draft.weekdays.remove(day.weekday)
+                                    }
+                                } else {
+                                    draft.weekdays.insert(day.weekday)
+                                }
+                            }
+                            .buttonStyle(ApplePresetChipButtonStyle(isSelected: selected))
+                            .help(day.full)
+                            .accessibilityLabel(day.full)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("Repeat Days")
+                } footer: {
+                    Text("Select at least one day of the week.")
+                }
+            }
+            .formStyle(.grouped)
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(VoltGuardColors.red)
+                        .accessibilityHidden(true)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(VoltGuardColors.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+
+            Divider()
+
+            HStack {
+                Button("Cancel") { onCancel() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
+                Spacer()
+                Button(draft.isEditingExisting ? "Save Changes" : "Add Schedule") {
+                    onSave(draft)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!isConnected || isSaving || draft.weekdays.isEmpty)
+            }
+            .padding(14)
+        }
+        .frame(width: 420, height: 400)
+    }
+}
+
+private typealias ScheduleDraftMirror = SchedulesTabView.ScheduleDraft
+
+private extension SchedulesTabView.ScheduleDraft {
+    var placeholderName: String {
+        switch action {
+        case .setLimit: return "Limit to \(Int(limitValue.rounded()))%"
+        case .topUp: return "Top Up to 100%"
+        case .startCalibration: return "Calibration"
+        case .enableSailing: return "Enable Charge Window"
+        case .disableSailing: return "Disable Charge Window"
         }
     }
 }

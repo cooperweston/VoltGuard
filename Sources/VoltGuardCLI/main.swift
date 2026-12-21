@@ -1,0 +1,539 @@
+import Foundation
+import VoltGuardCore
+
+private struct OfflineStatusPayload: Codable {
+    let daemonOnline: Bool
+    let error: String
+    let telemetry: BatteryTelemetry
+}
+
+private func printHelp() {
+    print("""
+    voltguard v\(VoltGuardPaths.version) — macOS Battery Charge Limiter & Telemetry CLI
+
+    Usage:
+      voltguard status [--json]                        Show live battery status & power flow
+      voltguard limit <20-100>                         Set battery charge limit (%)
+      voltguard topup [on|off]                         Temporarily charge to 100%
+      voltguard pause [on|off]                         Pause charging now and run on wall power
+      voltguard sail [on|off] [--diff <2-40>]          Configure Sailing Mode hysteresis
+      voltguard heat [on|off] [--max <C>] [--resume <C>]
+                                                       Configure Heat Protection thresholds
+      voltguard discharge <15-95 | off>                Force discharge to target SoC (or stop)
+      voltguard calibrate <start [--hold <sec>] | stop>
+                                                       Start or stop battery calibration cycle
+      voltguard reset                                  Reset SMC to Apple defaults (BCLM=100, CH0J=0)
+      voltguard probe                                  Probe SMC BCLM and CH0J hardware capability
+      voltguard help                                   Show this help message
+    """)
+}
+
+private func formatUptime(_ seconds: Int) -> String {
+    let days = seconds / 86400
+    let hours = (seconds % 86400) / 3600
+    let mins = (seconds % 3600) / 60
+    let secs = seconds % 60
+    if days > 0 {
+        return "\(days)d \(hours)h \(mins)m"
+    } else if hours > 0 {
+        return "\(hours)h \(mins)m \(secs)s"
+    } else if mins > 0 {
+        return "\(mins)m \(secs)s"
+    } else {
+        return "\(secs)s"
+    }
+}
+
+private func formatTimeRemaining(_ minutes: Int?) -> String {
+    guard let minutes, minutes > 0 else { return "Calculating / N/A" }
+    let h = minutes / 60
+    let m = minutes % 60
+    if h > 0 {
+        return "\(h)h \(m)m"
+    }
+    return "\(m)m"
+}
+
+private func printTelemetrySection(_ t: BatteryTelemetry) {
+    print("  Charge         : UI \(t.uiSoc)% | Raw \(t.rawSoc)% (\(t.currentCapacityMah) / \(t.maxCapacityMah) mAh)")
+    let powerSource = t.externalConnected ? "AC Adapter" : "Battery"
+    let chargeState: String
+    if t.fullyCharged {
+        chargeState = "Fully Charged"
+    } else if t.isCharging {
+        chargeState = "Charging"
+    } else if t.externalConnected {
+        chargeState = "Not Charging (Wall Power)"
+    } else {
+        chargeState = "Discharging"
+    }
+    print("  Power Source   : \(powerSource) — \(chargeState)")
+
+    let adapterDetail: String
+    if t.externalConnected {
+        let rated = t.adapterRatedWatts > 0 ? " / \(t.adapterRatedWatts)W rated" : ""
+        let name = t.adapterName.isEmpty || t.adapterName == "None" ? "" : " (\(t.adapterName))"
+        adapterDetail = String(format: "%.1fW%@%@", t.adapterPowerWatts, rated, name)
+    } else {
+        adapterDetail = "Disconnected"
+    }
+    print("  Power Flow     : Adapter \(adapterDetail)")
+    print(String(format: "                   System %.1fW | Battery %+.1fW (%.2fV, %+dmA)",
+                 t.systemPowerWatts, t.batteryPowerWatts, Double(t.voltageMv) / 1000.0, t.amperageMa))
+
+    print(String(format: "  Temperature    : %.1f °C", t.temperatureC))
+    if !t.cellVoltagesMv.isEmpty {
+        let cells = t.cellVoltagesMv.map { "\($0)mV" }.joined(separator: ", ")
+        print("  Cell Voltages  : [\(cells)] (delta \(t.cellDeltaMv)mV)")
+    }
+    print(String(format: "  Battery Health : %.1f%% (%d / %d mAh design) | Cycles: %d / %d",
+                 t.healthPercent, t.maxCapacityMah, t.designCapacityMah, t.cycleCount, t.designCycleCount))
+    if let rem = t.timeRemainingMin, rem > 0 {
+        print("  Time Remaining : \(formatTimeRemaining(rem))")
+    }
+}
+
+private func printDaemonStatus(_ status: DaemonStatus) {
+    let t = status.telemetry
+    let c = status.config
+
+    print("VoltGuard Status (v\(status.daemonVersion))")
+    print("============================================================")
+    print("  Daemon         : Online (PID \(status.daemonPid), uptime \(formatUptime(status.uptimeSeconds)))")
+    print("  Operating Mode : \(status.mode.displayTitle)")
+    if !status.statusNote.isEmpty {
+        print("  Status Note    : \(status.statusNote)")
+    }
+    print("------------------------------------------------------------")
+    printTelemetrySection(t)
+    print("------------------------------------------------------------")
+    let bclmNow = t.smcBclm.map(String.init) ?? "N/A"
+    print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (offset -\(c.hardwareOffset) -> target BCLM \(status.targetBclm), SMC BCLM \(bclmNow))")
+    let ch0jState = status.ch0jActive ? "ACTIVE (Adapter Inhibited)" : "Off"
+    print("  CH0J Support   : \(status.ch0jCapability.rawValue) | State: \(ch0jState)")
+
+    var features: [String] = []
+    if c.sailingModeEnabled {
+        let sailState = status.sailingHolding ? "HOLDING" : "ready"
+        features.append("Sailing (diff \(c.sailingDifference)%, \(sailState))")
+    }
+    if c.heatProtectionEnabled {
+        let heatState = status.heatPaused ? "PAUSED" : "armed"
+        features.append(String(format: "Heat Protection (>=%.0f°C / resume <=%.0f°C, %@)",
+                               c.heatProtectionMaxTempC, c.heatProtectionResumeTempC, heatState))
+    }
+    if c.topUpActive {
+        features.append("Top Up to 100%")
+    }
+    if c.pauseChargingActive {
+        features.append("Pause Charging")
+    }
+    if let target = c.dischargeTargetUI {
+        features.append("Discharge -> \(target)%")
+    }
+    if c.calibration.isActive {
+        features.append("Calibration (\(c.calibration.phase.displayName))")
+    }
+    if !c.schedules.isEmpty {
+        let enabledCount = c.schedules.filter(\.enabled).count
+        features.append("Schedules (\(enabledCount)/\(c.schedules.count) enabled)")
+    }
+
+    print("  Features       : \(features.isEmpty ? "None" : features.joined(separator: " | "))")
+}
+
+private func printJSON<T: Encodable>(_ value: T) {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    encoder.dateEncodingStrategy = .iso8601
+    if let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) {
+        print(text)
+    } else {
+        fputs("Error: failed to encode JSON output\n", stderr)
+        exit(1)
+    }
+}
+
+private func parseBoolToggle(_ raw: String) -> Bool? {
+    switch raw.lowercased() {
+    case "on", "true", "1", "enable", "enabled", "yes":
+        return true
+    case "off", "false", "0", "disable", "disabled", "no":
+        return false
+    default:
+        return nil
+    }
+}
+
+private func sendOrFail(_ command: IPCCommand) -> IPCResponse {
+    let client = VoltGuardIPCClient()
+    do {
+        let response = try client.send(command)
+        if !response.ok {
+            fputs("Error: \(response.error ?? "Daemon rejected command")\n", stderr)
+            exit(1)
+        }
+        return response
+    } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        fputs("Hint: Make sure voltguardd is installed and running (sudo ./scripts/install.sh).\n", stderr)
+        exit(1)
+    }
+}
+
+private func runStatus(args: [String]) -> Int32 {
+    let jsonOutput = args.contains("--json")
+    let client = VoltGuardIPCClient()
+
+    do {
+        let response = try client.send(.getStatus)
+        if response.ok, let status = response.status {
+            if jsonOutput {
+                printJSON(status)
+            } else {
+                printDaemonStatus(status)
+            }
+            return 0
+        } else {
+            fputs("Error: \(response.error ?? "Invalid response from daemon")\n", stderr)
+            return 1
+        }
+    } catch {
+        // Fallback: read local read-only telemetry even when voltguardd is offline.
+        let smc = try? SMCClient()
+        let cap: CH0JCapability = smc?.probeCH0J() ?? .unknown
+        let telemetry = BatteryReader().readTelemetry(smc: smc, ch0jCapability: cap)
+
+        if jsonOutput {
+            printJSON(OfflineStatusPayload(
+                daemonOnline: false,
+                error: error.localizedDescription,
+                telemetry: telemetry
+            ))
+            return 0
+        }
+
+        print("VoltGuard Status (v\(VoltGuardPaths.version)) — LOCAL READ-ONLY FALLBACK")
+        print("============================================================")
+        print("  Daemon         : OFFLINE (\(error.localizedDescription))")
+        print("  Note           : Install/start daemon with: sudo ./scripts/install.sh")
+        print("------------------------------------------------------------")
+        printTelemetrySection(telemetry)
+        print("------------------------------------------------------------")
+        let bclmStr = telemetry.smcBclm.map(String.init) ?? "N/A"
+        print("  SMC BCLM       : \(bclmStr) | CH0J Capability: \(cap.rawValue)")
+        return 0
+    }
+}
+
+private func runLimit(args: [String]) -> Int32 {
+    guard let raw = args.first, let value = Int(raw), (20...100).contains(value) else {
+        fputs("Usage: voltguard limit <20-100>\n", stderr)
+        return 2
+    }
+    let resp = sendOrFail(.setChargeLimit(value))
+    print(resp.message ?? "Charge limit updated to \(value)%.")
+    if let status = resp.status {
+        print("Mode: \(status.mode.displayTitle) | Target BCLM: \(status.targetBclm) | UI SoC: \(status.telemetry.uiSoc)%")
+    }
+    return 0
+}
+
+private func runTopUp(args: [String]) -> Int32 {
+    let enable: Bool
+    if let first = args.first {
+        guard let parsed = parseBoolToggle(first) else {
+            fputs("Usage: voltguard topup [on|off]\n", stderr)
+            return 2
+        }
+        enable = parsed
+    } else {
+        enable = true
+    }
+    let resp = sendOrFail(.setTopUp(enable))
+    print(resp.message ?? "Top Up \(enable ? "enabled" : "disabled").")
+    if let status = resp.status {
+        print("Mode: \(status.mode.displayTitle) | Target BCLM: \(status.targetBclm)")
+    }
+    return 0
+}
+
+private func runPause(args: [String]) -> Int32 {
+    let enable: Bool
+    if let first = args.first {
+        guard let parsed = parseBoolToggle(first) else {
+            fputs("Usage: voltguard pause [on|off]\n", stderr)
+            return 2
+        }
+        enable = parsed
+    } else {
+        enable = true
+    }
+    let resp = sendOrFail(.setPauseCharging(enable))
+    print(resp.message ?? "Pause Charging \(enable ? "enabled" : "disabled").")
+    if let status = resp.status {
+        print("Mode: \(status.mode.displayTitle) | Target BCLM: \(status.targetBclm)")
+    }
+    return 0
+}
+
+private func runSail(args: [String]) -> Int32 {
+    var toggle: Bool?
+    var diff: Int?
+    var i = 0
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--diff" {
+            guard i + 1 < args.count, let val = Int(args[i + 1]), (2...40).contains(val) else {
+                fputs("Error: --diff requires an integer between 2 and 40.\n", stderr)
+                return 2
+            }
+            diff = val
+            i += 2
+        } else if let parsed = parseBoolToggle(arg) {
+            toggle = parsed
+            i += 1
+        } else {
+            fputs("Usage: voltguard sail [on|off] [--diff <2-40>]\n", stderr)
+            return 2
+        }
+    }
+
+    let current = sendOrFail(.getStatus)
+    guard var config = current.status?.config else {
+        fputs("Error: Unable to fetch current configuration.\n", stderr)
+        return 1
+    }
+
+    if let toggle {
+        config.sailingModeEnabled = toggle
+    } else if diff == nil {
+        config.sailingModeEnabled = true
+    }
+    if let diff {
+        config.sailingDifference = diff
+    }
+
+    let resp = sendOrFail(.updateConfig(config))
+    if let updated = resp.status?.config {
+        print("Sailing Mode: \(updated.sailingModeEnabled ? "ON" : "OFF") (difference: \(updated.sailingDifference)%)")
+    } else {
+        print("Sailing Mode updated.")
+    }
+    return 0
+}
+
+private func runHeat(args: [String]) -> Int32 {
+    var toggle: Bool?
+    var maxTemp: Double?
+    var resumeTemp: Double?
+    var i = 0
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--max" {
+            guard i + 1 < args.count, let val = Double(args[i + 1]) else {
+                fputs("Error: --max requires a temperature in °C.\n", stderr)
+                return 2
+            }
+            maxTemp = val
+            i += 2
+        } else if arg == "--resume" {
+            guard i + 1 < args.count, let val = Double(args[i + 1]) else {
+                fputs("Error: --resume requires a temperature in °C.\n", stderr)
+                return 2
+            }
+            resumeTemp = val
+            i += 2
+        } else if let parsed = parseBoolToggle(arg) {
+            toggle = parsed
+            i += 1
+        } else {
+            fputs("Usage: voltguard heat [on|off] [--max <C>] [--resume <C>]\n", stderr)
+            return 2
+        }
+    }
+
+    let current = sendOrFail(.getStatus)
+    guard var config = current.status?.config else {
+        fputs("Error: Unable to fetch current configuration.\n", stderr)
+        return 1
+    }
+
+    if let toggle {
+        config.heatProtectionEnabled = toggle
+    } else if maxTemp == nil && resumeTemp == nil {
+        config.heatProtectionEnabled = true
+    }
+    if let maxTemp {
+        config.heatProtectionMaxTempC = maxTemp
+    }
+    if let resumeTemp {
+        config.heatProtectionResumeTempC = resumeTemp
+    }
+
+    let resp = sendOrFail(.updateConfig(config))
+    if let updated = resp.status?.config {
+        print(String(format: "Heat Protection: %@ (max %.1f°C, resume %.1f°C)",
+                     updated.heatProtectionEnabled ? "ON" : "OFF",
+                     updated.heatProtectionMaxTempC,
+                     updated.heatProtectionResumeTempC))
+    } else {
+        print("Heat Protection updated.")
+    }
+    return 0
+}
+
+private func runDischarge(args: [String]) -> Int32 {
+    guard let first = args.first else {
+        fputs("Usage: voltguard discharge <15-95 | off>\n", stderr)
+        return 2
+    }
+
+    let lower = first.lowercased()
+    if lower == "off" || lower == "stop" || lower == "cancel" {
+        let resp = sendOrFail(.stopDischarge)
+        print(resp.message ?? "Discharge stopped.")
+        return 0
+    }
+
+    guard let target = Int(first), (15...95).contains(target) else {
+        fputs("Usage: voltguard discharge <15-95 | off>\n", stderr)
+        return 2
+    }
+
+    let resp = sendOrFail(.startDischarge(target))
+    print(resp.message ?? "Discharge started to \(target)%.")
+    if let status = resp.status, status.mode == .dischargingManualNeeded {
+        print("Note: SMC CH0J is unavailable on this Mac (\(status.ch0jCapability.rawValue)). Unplug your charger to discharge to \(target)%.")
+    }
+    return 0
+}
+
+private func runCalibrate(args: [String]) -> Int32 {
+    guard let action = args.first?.lowercased() else {
+        fputs("Usage: voltguard calibrate <start [--hold <sec>] | stop>\n", stderr)
+        return 2
+    }
+
+    switch action {
+    case "start":
+        var holdSeconds = 3600
+        var i = 1
+        while i < args.count {
+            if args[i] == "--hold" {
+                guard i + 1 < args.count, let sec = Int(args[i + 1]), sec >= 0 else {
+                    fputs("Error: --hold requires a non-negative integer number of seconds.\n", stderr)
+                    return 2
+                }
+                holdSeconds = sec
+                i += 2
+            } else {
+                fputs("Usage: voltguard calibrate <start [--hold <sec>] | stop>\n", stderr)
+                return 2
+            }
+        }
+        let resp = sendOrFail(.startCalibration(holdSeconds: holdSeconds))
+        print(resp.message ?? "Calibration started.")
+        if let status = resp.status {
+            print("Phase: \(status.config.calibration.phase.displayName)")
+        }
+        return 0
+
+    case "stop", "off", "cancel":
+        let resp = sendOrFail(.stopCalibration)
+        print(resp.message ?? "Calibration stopped.")
+        return 0
+
+    default:
+        fputs("Usage: voltguard calibrate <start [--hold <sec>] | stop>\n", stderr)
+        return 2
+    }
+}
+
+private func runReset() -> Int32 {
+    let client = VoltGuardIPCClient()
+    do {
+        let resp = try client.send(.resetToDefaults)
+        if resp.ok {
+            print(resp.message ?? "Reset SMC to Apple defaults (BCLM=100, CH0J=0).")
+            return 0
+        } else {
+            fputs("Error: \(resp.error ?? "Reset failed")\n", stderr)
+            return 1
+        }
+    } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        fputs("Hint: If voltguardd is stopped, reset SMC directly with: sudo /usr/local/bin/voltguardd --reset\n", stderr)
+        return 1
+    }
+}
+
+private func runProbe() -> Int32 {
+    let client = VoltGuardIPCClient()
+    do {
+        let resp = try client.send(.probeHardware)
+        if resp.ok {
+            print(resp.message ?? "Hardware probe complete.")
+            if let status = resp.status {
+                print("CH0J Capability: \(status.ch0jCapability.rawValue) | SMC BCLM: \(status.telemetry.smcBclm.map(String.init) ?? "N/A")")
+            }
+            return 0
+        } else {
+            fputs("Error: \(resp.error ?? "Probe failed")\n", stderr)
+            return 1
+        }
+    } catch {
+        fputs("Daemon offline (\(error.localizedDescription)); running local SMC probe...\n", stderr)
+        do {
+            let smc = try SMCClient()
+            let cap = smc.probeCH0J()
+            let bclm = try? smc.readBCLM()
+            print("Local Probe: SMC OK | BCLM=\(bclm.map(String.init) ?? "unreadable") | CH0J=\(cap.rawValue)")
+            return 0
+        } catch {
+            fputs("Local SMC probe failed: \(error.localizedDescription)\n", stderr)
+            fputs("Hint: Try running with root privileges: sudo /usr/local/bin/voltguardd --probe-only\n", stderr)
+            return 1
+        }
+    }
+}
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+guard let subcommand = arguments.first?.lowercased() else {
+    printHelp()
+    exit(0)
+}
+let rest = Array(arguments.dropFirst())
+
+switch subcommand {
+case "status":
+    exit(runStatus(args: rest))
+case "limit":
+    exit(runLimit(args: rest))
+case "topup":
+    exit(runTopUp(args: rest))
+case "pause":
+    exit(runPause(args: rest))
+case "sail", "sailing":
+    exit(runSail(args: rest))
+case "heat":
+    exit(runHeat(args: rest))
+case "discharge":
+    exit(runDischarge(args: rest))
+case "calibrate", "calibration":
+    exit(runCalibrate(args: rest))
+case "reset":
+    exit(runReset())
+case "probe":
+    exit(runProbe())
+case "help", "--help", "-h":
+    printHelp()
+    exit(0)
+case "version", "--version", "-v":
+    print("voltguard \(VoltGuardPaths.version)")
+    exit(0)
+default:
+    fputs("Unknown command: \(subcommand)\n\n", stderr)
+    printHelp()
+    exit(2)
+}

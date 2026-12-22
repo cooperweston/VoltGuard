@@ -94,7 +94,7 @@ if [[ -f "/Library/Application Support/VoltGuard/config.json" ]]; then
 fi
 
 APP_VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' "${REPO_ROOT}/Sources/VoltGuardCore/Models.swift" | head -n 1)"
-APP_VERSION="${APP_VERSION:-1.1.0}"
+APP_VERSION="${APP_VERSION:-1.2.0}"
 BUILD_NUMBER="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo 1)"
 
 ICON_SRC="${REPO_ROOT}/Resources/VoltGuard.icns"

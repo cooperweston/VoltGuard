@@ -60,36 +60,33 @@ enum ConnectionState: Equatable {
     }
 }
 
-// MARK: - High-Contrast Adaptive Semantic Colors
+// MARK: - Apple System & Liquid Glass Legible Semantic Colors
 
-/// Adaptive semantic colors tuned for legibility on translucent macOS `.popover` vibrancy
-/// surfaces (including Light Mode popovers over dark backdrops) as well as Dark Mode and
-/// Increase Contrast accessibility settings.
+/// Uses Apple system `.green` for healthy/active states, plus high-contrast adaptive amber/red
+/// and secondary text colors tuned so labels and badges stay sharp on translucent macOS 26
+/// Liquid Glass popovers in both Light Mode and Dark Mode.
 enum VoltGuardColors {
-    /// High-contrast amber/orange for battery discharge power, warnings, and attention states.
-    /// Avoids washed-out Light Mode `systemOrange` (`#FF9500`) against translucent gray backdrops.
+    static let green: Color = .green
+
     static let amber: Color = adaptive(
-        light: (120.0 / 255.0, 34.0 / 255.0, 0.0),          // #782200 — deep burnt amber
-        lightHighContrast: (92.0 / 255.0, 24.0 / 255.0, 0.0), // #5C1800
-        dark: (1.0, 0.67, 0.16),                              // #FFAB29 — bright warm amber
-        darkHighContrast: (1.0, 0.76, 0.30)                   // #FFC24D
+        light: (0.68, 0.25, 0.0),              // #AD4000 — crisp high-contrast amber on Light Mode glass
+        lightHighContrast: (0.50, 0.16, 0.0),  // #802900
+        dark: (1.0, 0.67, 0.16),               // #FFAB29 — bright warm amber on Dark Mode glass
+        darkHighContrast: (1.0, 0.76, 0.30)    // #FFC24D
     )
 
-    /// High-contrast adaptive green for charging, healthy states, and active buttons (meets WCAG contrast in Light Mode).
-    static let green: Color = adaptive(
-        light: (0.09, 0.49, 0.21),            // #177D36 — rich accessible emerald
-        lightHighContrast: (0.05, 0.38, 0.14),
-        dark: (0.20, 0.84, 0.36),             // #33D65C — bright Apple system green
-        darkHighContrast: (0.28, 0.90, 0.44)
-    )
-
-    /// High-contrast red for thermal alerts, hardware errors, and destructive indicators.
     static let red: Color = adaptive(
-        light: (0.65, 0.08, 0.08),            // #A61414 — deep crimson
-        lightHighContrast: (0.50, 0.04, 0.04),
-        dark: (1.0, 0.35, 0.32),              // #FF5952 — bright dark-mode red
+        light: (0.76, 0.10, 0.10),             // #C21A1A — vivid readable red on Light Mode glass
+        lightHighContrast: (0.58, 0.04, 0.04),
+        dark: (1.0, 0.35, 0.32),               // #FF5952
         darkHighContrast: (1.0, 0.46, 0.44)
     )
+
+    /// Stronger secondary label tone than `.secondary` so small metadata stays legible on Liquid Glass.
+    static let secondaryText: Color = Color.primary.opacity(0.72)
+
+    /// Readable muted tone for scale ticks, chevrons, and keyboard shortcut hints on Liquid Glass.
+    static let mutedText: Color = Color.primary.opacity(0.55)
 
     private static func adaptive(
         light: (CGFloat, CGFloat, CGFloat),
@@ -259,29 +256,25 @@ enum VoltGuardFormatters {
         }
     }
 
-    /// Formats Celsius value in the user's macOS locale temperature unit (°C or °F).
-    static func temperature(_ celsius: Double, fractionDigits: Int = 1) -> String {
-        let measurement = Measurement(value: celsius, unit: UnitTemperature.celsius)
-        return measurement.formatted(
-            .measurement(
-                width: .abbreviated,
-                usage: .general,
-                numberFormatStyle: .number.precision(.fractionLength(fractionDigits))
-            )
-        )
+    /// Formats Celsius value in the user's macOS locale temperature unit (°C or °F) without
+    /// constructing a new ICU MeasurementFormatter on every call (~1 µs vs ~161 µs).
+    private static func usesFahrenheit() -> Bool {
+        UnitTemperature(forLocale: .current) == .fahrenheit
     }
 
-    /// Converts Celsius to the user's preferred temperature unit value for display/steppers if needed,
-    /// or formats an integer threshold cleanly.
+    static func temperature(_ celsius: Double, fractionDigits: Int = 1) -> String {
+        let isF = usesFahrenheit()
+        let val = isF ? (celsius * 9.0 / 5.0 + 32.0) : celsius
+        let unit = isF ? "°F" : "°C"
+        if fractionDigits <= 0 {
+            return "\(Int(val.rounded()))\(unit)"
+        }
+        return String(format: "%.*f%@", fractionDigits, val, unit)
+    }
+
+    /// Formats an integer temperature threshold cleanly in the user's preferred unit.
     static func temperatureThreshold(_ celsius: Double) -> String {
-        let measurement = Measurement(value: celsius, unit: UnitTemperature.celsius)
-        return measurement.formatted(
-            .measurement(
-                width: .abbreviated,
-                usage: .general,
-                numberFormatStyle: .number.precision(.fractionLength(0))
-            )
-        )
+        temperature(celsius, fractionDigits: 0)
     }
 
     static func watts(_ value: Double, signed: Bool = false) -> String {
@@ -429,13 +422,70 @@ enum VoltGuardFormatters {
 // MARK: - Native Template Menu Bar Icon Renderer
 
 enum MenuBarBatteryIconRenderer {
-    /// Renders a mode-aware monochrome template icon for the macOS menu bar:
+    private struct IconCacheKey: Hashable {
+        let soc: Int
+        let mode: OperatingMode
+        let isUnavailable: Bool
+        let isConnecting: Bool
+        let limitUI: Int?
+        let isLimitEnabled: Bool
+    }
+
+    @MainActor
+    private static var cache: [IconCacheKey: NSImage] = [:]
+
+    /// Renders (or returns a cached) mode-aware monochrome template icon for the macOS menu bar:
     /// - Running on battery: Apple-style vector battery silhouette tracking live SoC (0–100%).
     /// - Holding on AC: charger/plug (`powerplug.fill`).
     /// - Sailing (charge window): sail/wind (`wind`).
     /// - Charging / Top Up: lightning bolt (`bolt.fill`).
     /// - Other active/attention states: distinct SF Symbols matching each operating mode.
+    @MainActor
     static func makeTemplateImage(
+        soc: Int,
+        mode: OperatingMode,
+        connectionState: ConnectionState,
+        limitUI: Int?,
+        isLimitEnabled: Bool
+    ) -> NSImage {
+        let isUnavailable: Bool
+        let isConnecting: Bool
+        switch connectionState {
+        case .unavailable:
+            isUnavailable = true; isConnecting = false
+        case .connecting:
+            isUnavailable = false; isConnecting = true
+        case .connected, .reconnecting:
+            isUnavailable = false; isConnecting = false
+        }
+        // Only battery silhouette depends on exact soc/limit; symbol modes reuse a single cached NSImage.
+        let usesSilhouette = isConnecting || (!isUnavailable && mode == .onBattery)
+        let key = IconCacheKey(
+            soc: usesSilhouette ? max(0, min(100, soc)) : -1,
+            mode: (isUnavailable || isConnecting) ? .holdingOnAC : mode,
+            isUnavailable: isUnavailable,
+            isConnecting: isConnecting,
+            limitUI: usesSilhouette && isLimitEnabled ? limitUI : nil,
+            isLimitEnabled: usesSilhouette ? isLimitEnabled : false
+        )
+        if let cached = cache[key] {
+            return cached
+        }
+        let rendered = renderTemplateImage(
+            soc: soc,
+            mode: mode,
+            connectionState: connectionState,
+            limitUI: limitUI,
+            isLimitEnabled: isLimitEnabled
+        )
+        if cache.count > 64 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = rendered
+        return rendered
+    }
+
+    private static func renderTemplateImage(
         soc: Int,
         mode: OperatingMode,
         connectionState: ConnectionState,

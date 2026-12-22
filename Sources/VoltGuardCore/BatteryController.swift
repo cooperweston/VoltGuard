@@ -12,6 +12,22 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
     public var topUpReachedFullAt: Date?
     public var lastCalibrationOutcome: CalibrationOutcome
     public var lastCalibrationEndedAt: Date?
+    /// Cumulative estimated equivalent full battery cycles spared since install.
+    public var estimatedCyclesSaved: Double
+    /// Cumulative hours protected on AC power below 100% since install.
+    public var protectedHoursOnAC: Double
+    public var savingsTrackingSince: Date?
+    public var lastSavingsSampleAt: Date?
+    public var lastSavingsCapacityMah: Int?
+    public var lastSavingsHourlyRate: Double
+    public var lastSavingsWearRatio: Double
+
+    public mutating func resetSavingsBaseline() {
+        lastSavingsSampleAt = nil
+        lastSavingsCapacityMah = nil
+        lastSavingsHourlyRate = 0
+        lastSavingsWearRatio = 0
+    }
 
     public init(
         sailingHolding: Bool = false,
@@ -23,7 +39,14 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
         lastFiredScheduleOccurrences: [String: String] = [:],
         topUpReachedFullAt: Date? = nil,
         lastCalibrationOutcome: CalibrationOutcome = .none,
-        lastCalibrationEndedAt: Date? = nil
+        lastCalibrationEndedAt: Date? = nil,
+        estimatedCyclesSaved: Double = 0,
+        protectedHoursOnAC: Double = 0,
+        savingsTrackingSince: Date? = nil,
+        lastSavingsSampleAt: Date? = nil,
+        lastSavingsCapacityMah: Int? = nil,
+        lastSavingsHourlyRate: Double = 0,
+        lastSavingsWearRatio: Double = 0
     ) {
         self.sailingHolding = sailingHolding
         self.heatPaused = heatPaused
@@ -35,12 +58,20 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
         self.topUpReachedFullAt = topUpReachedFullAt
         self.lastCalibrationOutcome = lastCalibrationOutcome
         self.lastCalibrationEndedAt = lastCalibrationEndedAt
+        self.estimatedCyclesSaved = estimatedCyclesSaved
+        self.protectedHoursOnAC = protectedHoursOnAC
+        self.savingsTrackingSince = savingsTrackingSince
+        self.lastSavingsSampleAt = lastSavingsSampleAt
+        self.lastSavingsCapacityMah = lastSavingsCapacityMah
+        self.lastSavingsHourlyRate = lastSavingsHourlyRate
+        self.lastSavingsWearRatio = lastSavingsWearRatio
     }
 
     private enum CodingKeys: String, CodingKey {
         case sailingHolding, heatPaused, pausedBaselineSoc, lastAppliedInhibitoryBclm
         case lastScheduleMinuteKey, lastScheduleEvaluationAt, lastFiredScheduleOccurrences
         case topUpReachedFullAt, lastCalibrationOutcome, lastCalibrationEndedAt
+        case estimatedCyclesSaved, protectedHoursOnAC, savingsTrackingSince
     }
 
     public init(from decoder: Decoder) throws {
@@ -55,6 +86,14 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
         self.topUpReachedFullAt = try c.decodeIfPresent(Date.self, forKey: .topUpReachedFullAt)
         self.lastCalibrationOutcome = try c.decodeIfPresent(CalibrationOutcome.self, forKey: .lastCalibrationOutcome) ?? .none
         self.lastCalibrationEndedAt = try c.decodeIfPresent(Date.self, forKey: .lastCalibrationEndedAt)
+        self.estimatedCyclesSaved = try c.decodeIfPresent(Double.self, forKey: .estimatedCyclesSaved) ?? 0
+        self.protectedHoursOnAC = try c.decodeIfPresent(Double.self, forKey: .protectedHoursOnAC) ?? 0
+        self.savingsTrackingSince = try c.decodeIfPresent(Date.self, forKey: .savingsTrackingSince)
+        // Transient sampling baselines are intentionally never restored across daemon restarts.
+        self.lastSavingsSampleAt = nil
+        self.lastSavingsCapacityMah = nil
+        self.lastSavingsHourlyRate = 0
+        self.lastSavingsWearRatio = 0
     }
 }
 
@@ -109,6 +148,108 @@ public struct BatteryController: Sendable {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> ControllerDecision {
+        var decision = evaluateCore(
+            telemetry: telemetry,
+            config: config,
+            state: state,
+            ch0jCapability: ch0jCapability,
+            isSleeping: isSleeping,
+            now: now,
+            calendar: calendar
+        )
+        Self.updateSavingsStats(telemetry: telemetry, decision: &decision, now: now)
+        return decision
+    }
+
+    /// Estimates cumulative equivalent full battery cycles spared since install by combining:
+    /// 1. High-voltage float & trickle micro-cycle stress avoided while held below 100% on wall power.
+    /// 2. Reduced cyclic wear per partial charge capped below 100% (`ΔmAh / designCapacityMah`).
+    private static func updateSavingsStats(
+        telemetry: BatteryTelemetry,
+        decision: inout ControllerDecision,
+        now: Date
+    ) {
+        if decision.updatedState.savingsTrackingSince == nil {
+            decision.updatedState.savingsTrackingSince = now
+        }
+        guard telemetry.isSampleValid && telemetry.hasSocReading else {
+            decision.updatedState.resetSavingsBaseline()
+            return
+        }
+
+        let cfg = decision.updatedConfig
+        let prevAt = decision.updatedState.lastSavingsSampleAt
+        let prevCap = decision.updatedState.lastSavingsCapacityMah
+        let prevHourlyRate = decision.updatedState.lastSavingsHourlyRate
+        let prevWearRatio = decision.updatedState.lastSavingsWearRatio
+
+        let protectedActive = cfg.enabled
+            && !cfg.topUpActive
+            && !cfg.calibration.isActive
+            && decision.targetBclm < 100
+
+        let currentHourlyRate: Double
+        if protectedActive && telemetry.externalConnected && telemetry.uiSoc < 98 {
+            let voltageRelief = max(0.0, min(1.25, Double(98 - telemetry.uiSoc) / 18.0))
+            var rate = 0.018 * voltageRelief
+            if decision.updatedState.sailingHolding {
+                rate += 0.002
+            }
+            if decision.updatedState.heatPaused {
+                rate += 0.006
+            }
+            currentHourlyRate = rate
+        } else {
+            currentHourlyRate = 0
+        }
+
+        let currentWearRatio: Double = (protectedActive && cfg.chargeLimitUI < 100)
+            ? min(0.75, Double(100 - cfg.chargeLimitUI) * 0.0275)
+            : 0
+
+        if let prevAt {
+            let dt = now.timeIntervalSince(prevAt)
+            if dt > 0 && dt <= 86_400 {
+                // 1. Avoided high-SoC float & trickle wear on wall power: credit only when protection
+                //    was already active on AC at the start of the interval and remains active now.
+                if prevHourlyRate > 0 && currentHourlyRate > 0 {
+                    let hours = dt / 3600.0
+                    decision.updatedState.estimatedCyclesSaved += hours * prevHourlyRate
+                    decision.updatedState.protectedHoursOnAC += hours
+                }
+
+                // 2. Reduced cyclic wear on partial charges capped below 100%
+                if prevWearRatio > 0
+                    && currentWearRatio > 0
+                    && telemetry.designCapacityMah > 0
+                    && telemetry.currentCapacityMah > 0,
+                   let prevCap, prevCap > 0 {
+                    let deltaMah = telemetry.currentCapacityMah - prevCap
+                    if deltaMah > 0 && deltaMah < telemetry.designCapacityMah {
+                        let equivCyclesCharged = Double(deltaMah) / Double(telemetry.designCapacityMah)
+                        decision.updatedState.estimatedCyclesSaved += equivCyclesCharged * prevWearRatio
+                    }
+                }
+            }
+        }
+
+        decision.updatedState.lastSavingsSampleAt = now
+        decision.updatedState.lastSavingsHourlyRate = currentHourlyRate
+        decision.updatedState.lastSavingsWearRatio = currentWearRatio
+        decision.updatedState.lastSavingsCapacityMah = telemetry.currentCapacityMah > 0
+            ? telemetry.currentCapacityMah
+            : nil
+    }
+
+    private func evaluateCore(
+        telemetry: BatteryTelemetry,
+        config: VoltGuardConfig,
+        state: ControllerRuntimeState,
+        ch0jCapability: CH0JCapability,
+        isSleeping: Bool = false,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ControllerDecision {
         var updatedConfig = config.clamped()
         var updatedState = state
 
@@ -130,12 +271,7 @@ public struct BatteryController: Sendable {
                 )
             } else {
                 updatedState.lastScheduleEvaluationAt = now
-                if let nowComps = Self.dateComponents(for: now, calendar: calendar) {
-                    updatedState.lastScheduleMinuteKey = Self.formatMinuteKey(
-                        year: nowComps.year, month: nowComps.month, day: nowComps.day,
-                        hour: nowComps.hour, minute: nowComps.minute
-                    )
-                }
+                updatedState.lastScheduleMinuteKey = nil
             }
         }
 
@@ -664,54 +800,106 @@ public struct BatteryController: Sendable {
         )
 
         let prevEval = state.lastScheduleEvaluationAt
+        let nowMinuteIdx = Int64(floor(now.timeIntervalSince1970 / 60.0))
+        let prevMinuteIdx = prevEval.map { Int64(floor($0.timeIntervalSince1970 / 60.0)) }
         defer {
             state.lastScheduleMinuteKey = currentMinuteKey
             state.lastScheduleEvaluationAt = now
         }
 
-        // Fast path: same minute already evaluated with no sleep gap
-        if currentMinuteKey == state.lastScheduleMinuteKey {
+        // Fast path: same absolute minute already evaluated with no sleep/DST gap
+        if currentMinuteKey == state.lastScheduleMinuteKey && prevMinuteIdx == nowMinuteIdx {
             return
         }
 
         var modified = false
 
         // 1. If we skipped at least one full calendar minute boundary (bounded to last 24h),
-        //    catch up missed non-disruptive schedules in chronological order.
-        if let prevEval {
-            let prevMinuteIdx = Int64(floor(prevEval.timeIntervalSince1970 / 60.0))
-            let nowMinuteIdx = Int64(floor(now.timeIntervalSince1970 / 60.0))
+        //    catch up missed non-disruptive schedules in chronological order in O(schedules) time
+        //    instead of iterating minute-by-minute across up to 1,440 minutes.
+        if let prevMinuteIdx {
             if nowMinuteIdx - prevMinuteIdx >= 2 {
                 let minAllowedMinute = nowMinuteIdx - 1_440 // cap catch-up to 24 hours
                 let startMinute = max(prevMinuteIdx + 1, minAllowedMinute)
                 let endMinute = nowMinuteIdx - 1 // exclude current minute (handled below)
                 if startMinute <= endMinute {
                     let topUpCatchUpCutoffSec = now.timeIntervalSince1970 - 7_200 // only catch up Top Up within 2h
-                    var m = startMinute
-                    while m <= endMinute {
-                        let sampleDate = Date(timeIntervalSince1970: Double(m * 60))
-                        if let c = Self.dateComponents(for: sampleDate, calendar: calendar) {
-                            let key = Self.formatMinuteKey(
-                                year: c.year, month: c.month, day: c.day, hour: c.hour, minute: c.minute
+                    let searchAnchor = Date(timeIntervalSince1970: Double(startMinute * 60) - 1.0)
+
+                    struct MissedEvent {
+                        let minuteIdx: Int64
+                        let scheduleOrder: Int
+                        let key: String
+                        let schedule: ChargeSchedule
+                    }
+                    var missed: [MissedEvent] = []
+                    for (schedIdx, schedule) in config.schedules.enumerated() where schedule.enabled {
+                        // Never retroactively launch disruptive multi-hour calibration after sleep
+                        if schedule.action == .startCalibration { continue }
+                        var seenMinuteIdxs = Set<Int64>()
+                        for wd in schedule.weekdays where (1...7).contains(wd) {
+                            let target = DateComponents(
+                                hour: schedule.hour,
+                                minute: schedule.minute,
+                                second: 0,
+                                weekday: wd
                             )
-                            for schedule in config.schedules where schedule.enabled {
-                                guard schedule.hour == c.hour,
-                                      schedule.minute == c.minute,
-                                      schedule.weekdays.contains(c.weekday) else { continue }
-                                // Never retroactively launch disruptive multi-hour calibration after sleep
-                                if schedule.action == .startCalibration { continue }
-                                // Only catch up Top Up if missed recently (<= 2 hours ago)
-                                if schedule.action == .topUp && sampleDate.timeIntervalSince1970 < topUpCatchUpCutoffSec {
-                                    continue
+                            // Check both .first and .last repeatedTimePolicy with .strict matching so:
+                            // - Spring-forward nonexistent local times are never matched.
+                            // - Fall-back repeated hours are found even if only the second occurrence falls in-window.
+                            for repeatPolicy: Calendar.RepeatedTimePolicy in [.first, .last] {
+                                calendar.enumerateDates(
+                                    startingAfter: searchAnchor,
+                                    matching: target,
+                                    matchingPolicy: .strict,
+                                    repeatedTimePolicy: repeatPolicy,
+                                    direction: .forward
+                                ) { matchDate, _, stop in
+                                    guard let fireDate = matchDate else {
+                                        stop = true
+                                        return
+                                    }
+                                    let fireSec = fireDate.timeIntervalSince1970
+                                    let fireMinuteIdx = Int64(floor(fireSec / 60.0))
+                                    if fireMinuteIdx > endMinute {
+                                        stop = true
+                                        return
+                                    }
+                                    guard fireMinuteIdx >= startMinute else { return }
+                                    guard seenMinuteIdxs.insert(fireMinuteIdx).inserted else { return }
+                                    // Only catch up Top Up if missed recently (<= 2 hours ago)
+                                    if schedule.action == .topUp && fireSec < topUpCatchUpCutoffSec {
+                                        return
+                                    }
+                                    guard let c = Self.dateComponents(for: fireDate, calendar: calendar) else { return }
+                                    let key = Self.formatMinuteKey(
+                                        year: c.year, month: c.month, day: c.day,
+                                        hour: c.hour, minute: c.minute
+                                    )
+                                    missed.append(MissedEvent(
+                                        minuteIdx: fireMinuteIdx,
+                                        scheduleOrder: schedIdx,
+                                        key: key,
+                                        schedule: schedule
+                                    ))
                                 }
-                                let schedId = schedule.id.uuidString
-                                if state.lastFiredScheduleOccurrences[schedId] == key { continue }
-                                executeSchedule(schedule, config: &config, state: &state, now: now)
-                                state.lastFiredScheduleOccurrences[schedId] = key
-                                modified = true
                             }
                         }
-                        m += 1
+                    }
+
+                    if missed.count > 1 {
+                        missed.sort {
+                            if $0.minuteIdx != $1.minuteIdx { return $0.minuteIdx < $1.minuteIdx }
+                            return $0.scheduleOrder < $1.scheduleOrder
+                        }
+                    }
+
+                    for ev in missed {
+                        let schedId = ev.schedule.id.uuidString
+                        if state.lastFiredScheduleOccurrences[schedId] == ev.key { continue }
+                        executeSchedule(ev.schedule, config: &config, state: &state, now: now)
+                        state.lastFiredScheduleOccurrences[schedId] = ev.key
+                        modified = true
                     }
                 }
             }

@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
+import notify
 import VoltGuardCore
 
 final class DaemonService: @unchecked Sendable {
@@ -35,15 +36,33 @@ final class DaemonService: @unchecked Sendable {
     private var lastFastRefreshNs: UInt64 = 0
     private var lastFullSMCRefreshNs: UInt64 = 0
     private var lastPowerRefreshNs: UInt64 = 0
-    private var controlTickCount: UInt64 = 0
+    private var lastBclmVerifyNs: UInt64 = 0
 
     private var cachedStatusPayload: Data?
     private var cachedStatusUptimeSec: Int = -1
+
+    // Zero-syscall mmap SeqLock publisher + Darwin notify push deduplication
+    private var sharedMemory: SharedMemoryWriter?
+    private struct NotificationFingerprint: Equatable {
+        var configRevision: UInt64
+        var mode: OperatingMode
+        var uiSoc: Int
+        var externalConnected: Bool
+        var isCharging: Bool
+        var sailingHolding: Bool
+        var heatPaused: Bool
+        var targetBclm: Int
+        var lastHardwareError: String?
+        var calibrationPhase: CalibrationPhase
+    }
+    private var lastNotifiedFingerprint: NotificationFingerprint?
 
     // Coalesced async disk persistence
     private var pendingPersistConfig: VoltGuardConfig?
     private var pendingPersistRuntimeState: ControllerRuntimeState?
     private var persistScheduled = false
+    private var lastPersistedCyclesSaved: Double = 0
+    private var lastPersistedProtectedHours: Double = 0
 
     private var sleepAssertionID: IOPMAssertionID = 0
     private var hasSleepAssertion = false
@@ -55,12 +74,25 @@ final class DaemonService: @unchecked Sendable {
     private static let fullStatusTTLNs: UInt64 = 1_500_000_000
     private static let fastStatusTTLNs: UInt64 = 2_000_000_000
     private static let mutationReuseTTLNs: UInt64 = 400_000_000
-    private static let bclmVerifyIntervalTicks: UInt64 = 20
+    private static let bclmVerifyIntervalNs: UInt64 = 60_000_000_000
 
     init(smc: (any SMCControlling)? = nil) throws {
         self.smc = try smc ?? SMCClient()
         self.config = ConfigStore.loadOrCreateDefault()
-        self.runtimeState = ConfigStore.loadRuntimeState()
+        var loadedState = ConfigStore.loadRuntimeState()
+        loadedState.resetSavingsBaseline()
+        if loadedState.savingsTrackingSince == nil {
+            // Seed tracking start from config.json creation date if already installed, else now
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: VoltGuardPaths.configPath),
+               let created = attrs[.creationDate] as? Date {
+                loadedState.savingsTrackingSince = created
+            } else {
+                loadedState.savingsTrackingSince = Date()
+            }
+        }
+        self.runtimeState = loadedState
+        self.lastPersistedCyclesSaved = loadedState.estimatedCyclesSaved
+        self.lastPersistedProtectedHours = loadedState.protectedHoursOnAC
     }
 
     func start() throws {
@@ -81,6 +113,11 @@ final class DaemonService: @unchecked Sendable {
         let watcherReady = watcher.start()
 
         stateQueue.sync {
+            self.sharedMemory = SharedMemoryWriter(path: VoltGuardPaths.sharedMemoryPath)
+            if self.sharedMemory != nil {
+                DaemonLogger.info("Shared memory snapshot ready at \(VoltGuardPaths.sharedMemoryPath)")
+            }
+
             self.powerWatcherReady = watcherReady
             let probed = self.smc.probeCH0J()
             if !watcherReady && probed == .supported {
@@ -94,6 +131,7 @@ final class DaemonService: @unchecked Sendable {
             if let bclm = try? self.smc.readBCLM() {
                 self.lastKnownBclm = Int(bclm)
                 self.lastHardwareVerifiedAt = Date()
+                self.lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
                 DaemonLogger.info("Initial SMC BCLM = \(bclm)")
             } else {
                 DaemonLogger.warn("Could not read initial SMC BCLM")
@@ -106,15 +144,15 @@ final class DaemonService: @unchecked Sendable {
             }
 
             self.runControlCycleLocked(forceReapply: true, reason: "startup", forceFullSMC: false)
-        }
 
-        let controlTimer = DispatchSource.makeTimerSource(queue: stateQueue)
-        controlTimer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(250))
-        controlTimer.setEventHandler { [weak self] in
-            self?.runPeriodicTickLocked()
+            let controlTimer = DispatchSource.makeTimerSource(queue: self.stateQueue)
+            controlTimer.setEventHandler { [weak self] in
+                self?.runPeriodicTickLocked()
+            }
+            self.timer = controlTimer
+            self.rescheduleControlTimerLocked()
+            controlTimer.resume()
         }
-        self.timer = controlTimer
-        controlTimer.resume()
 
         let server = IPCServer(socketPath: VoltGuardPaths.socketPath) { [weak self] command in
             guard let self else {
@@ -152,6 +190,8 @@ final class DaemonService: @unchecked Sendable {
                 }
             }
             self.releaseSleepAssertionLocked()
+            self.sharedMemory?.close(unlinkFile: true)
+            self.sharedMemory = nil
             self.scheduleSaveRuntimeStateLocked()
         }
 
@@ -204,7 +244,7 @@ final class DaemonService: @unchecked Sendable {
             switch command {
             case .getMenuBarStatus:
                 if self.lastDecision == nil || (nowNs &- self.lastFastRefreshNs) >= Self.fastStatusTTLNs {
-                    let t = self.batteryReader.readTelemetry(
+                    var t = self.batteryReader.readTelemetry(
                         smc: self.smc,
                         ch0jCapability: self.ch0jCapability,
                         strategy: .fast(
@@ -213,13 +253,19 @@ final class DaemonService: @unchecked Sendable {
                             cachedThermistors: self.lastThermistors
                         )
                     )
+                    let powerStillFresh = self.lastPowerRefreshNs != 0 && (nowNs &- self.lastPowerRefreshNs) < Self.fastStatusTTLNs
+                    if powerStillFresh {
+                        t.batteryPowerWatts = self.lastTelemetry.batteryPowerWatts
+                        t.systemPowerWatts = self.lastTelemetry.systemPowerWatts
+                        t.adapterPowerWatts = self.lastTelemetry.adapterPowerWatts
+                    }
                     self.lastTelemetry = t
                     self.lastFastRefreshNs = nowNs
-                    self.lastFullSMCRefreshNs = 0
-                    self.lastPowerRefreshNs = 0
                     self.cachedStatusPayload = nil
                     if self.lastDecision == nil {
                         self.runControlCycleLocked(forceReapply: false, reason: "getMenuBarStatus-init", forceFullSMC: false)
+                    } else {
+                        self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: false)
                     }
                 }
                 return self.encodedStatusResponseLocked(nowNs: nowNs)
@@ -242,6 +288,8 @@ final class DaemonService: @unchecked Sendable {
                     self.cachedStatusPayload = nil
                     if self.lastDecision == nil {
                         self.runControlCycleLocked(forceReapply: false, reason: "getMenuBarPowerStatus-init", forceFullSMC: false)
+                    } else {
+                        self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: false)
                     }
                 }
                 return self.encodedStatusResponseLocked(nowNs: nowNs)
@@ -257,6 +305,8 @@ final class DaemonService: @unchecked Sendable {
                     self.recordFullTelemetryLocked(freshTelemetry, nowNs: nowNs)
                     if self.lastDecision == nil {
                         self.runControlCycleLocked(forceReapply: false, reason: "getStatus-init", forceFullSMC: false, reuseCurrentTelemetry: true)
+                    } else {
+                        self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: false)
                     }
                 }
                 return self.encodedStatusResponseLocked(nowNs: nowNs)
@@ -361,6 +411,8 @@ final class DaemonService: @unchecked Sendable {
                 self.bumpRevisionLocked()
                 self.scheduleSaveConfigLocked()
                 self.cachedStatusPayload = nil
+                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.rescheduleControlTimerLocked()
                 return self.encodeResponseLocked(message: "Schedule saved", nowNs: nowNs)
 
             case .toggleSchedule(let id, let enabled):
@@ -374,6 +426,8 @@ final class DaemonService: @unchecked Sendable {
                 self.bumpRevisionLocked()
                 self.scheduleSaveConfigLocked()
                 self.cachedStatusPayload = nil
+                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.rescheduleControlTimerLocked()
                 return self.encodeResponseLocked(message: enabled ? "Schedule enabled" : "Schedule disabled", nowNs: nowNs)
 
             case .deleteSchedule(let id):
@@ -383,6 +437,8 @@ final class DaemonService: @unchecked Sendable {
                 self.scheduleSaveConfigLocked()
                 self.scheduleSaveRuntimeStateLocked()
                 self.cachedStatusPayload = nil
+                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.rescheduleControlTimerLocked()
                 return self.encodeResponseLocked(message: "Schedule deleted", nowNs: nowNs)
 
             case .setChargeLimit(let limit):
@@ -674,20 +730,77 @@ final class DaemonService: @unchecked Sendable {
                 let ch0jDesc = telemetry.smcCh0j.map(String.init) ?? "n/a"
                 let diag = "Hardware Probe: BCLM=\(bclmDesc), CH0J=\(self.ch0jCapability.rawValue) (raw=\(ch0jDesc)), UI SoC=\(telemetry.uiSoc)%, Raw SoC=\(telemetry.rawSoc)%, Temp=\(String(format: "%.1f", telemetry.temperatureC))°C"
                 DaemonLogger.info(diag)
+                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
                 return self.encodeResponseLocked(message: diag, nowNs: nowNs)
             }
         }
     }
 
-    // MARK: - Control Loop (stateQueue only)
+    // MARK: - Event-Driven Control Loop & Adaptive Deadline Timer (stateQueue only)
 
     private func runPeriodicTickLocked() {
-        controlTickCount &+= 1
-        // Always use uniform `.controlLoop` policy so thermal decisions never depend on whether UI windows are open.
         _ = runControlCycleLocked(
             forceReapply: false,
             reason: "periodic",
             forceFullSMC: false
+        )
+    }
+
+    /// Computes the next wake delay so `voltguardd` sleeps up to 30s in steady state (relying on
+    /// instant `IOPSNotification` wakeups for plug/unplug/SoC events), while waking promptly for
+    /// active calibration/discharge/heat/top-up operations and exact schedule boundaries.
+    private func nextControlDelaySecondsLocked(now: Date = Date()) -> Double {
+        let baseDelay: Double
+        if isSleeping {
+            baseDelay = 60.0
+        } else if config.calibration.isActive || config.dischargeTargetUI != nil || runtimeState.heatPaused {
+            baseDelay = 3.0
+        } else if config.topUpActive {
+            baseDelay = lastTelemetry.isCharging ? 3.0 : 10.0
+        } else if lastTelemetry.isCharging && config.heatProtectionEnabled {
+            baseDelay = 10.0
+        } else {
+            baseDelay = 30.0
+        }
+
+        var delay = baseDelay
+
+        // Clamp to exact next enabled schedule minute boundary (+0.25s margin past :00)
+        if !isSleeping && config.enabled {
+            let calendar = Calendar.current
+            var earliestNext: Date?
+            for sched in config.schedules where sched.enabled && !sched.weekdays.isEmpty {
+                for wd in sched.weekdays where (1...7).contains(wd) {
+                    var comps = DateComponents()
+                    comps.weekday = wd
+                    comps.hour = sched.hour
+                    comps.minute = sched.minute
+                    comps.second = 0
+                    if let next = calendar.nextDate(after: now, matching: comps, matchingPolicy: .nextTime) {
+                        if earliestNext == nil || next < earliestNext! {
+                            earliestNext = next
+                        }
+                    }
+                }
+            }
+            if let next = earliestNext {
+                let untilSchedule = max(0.5, next.timeIntervalSince(now) + 0.25)
+                delay = min(delay, untilSchedule)
+            }
+        }
+
+        return max(0.5, delay)
+    }
+
+    private func rescheduleControlTimerLocked() {
+        guard let timer else { return }
+        let delaySec = nextControlDelaySecondsLocked()
+        let delayMs = max(500, Int((delaySec * 1000.0).rounded()))
+        let leewayMs = min(500, max(50, delayMs / 10))
+        timer.schedule(
+            deadline: .now() + .milliseconds(delayMs),
+            repeating: .never,
+            leeway: .milliseconds(leewayMs)
         )
     }
 
@@ -704,6 +817,7 @@ final class DaemonService: @unchecked Sendable {
         if telemetry.smcBclmFresh, let b = telemetry.smcBclm {
             self.lastKnownBclm = b
             self.lastHardwareVerifiedAt = Date()
+            self.lastBclmVerifyNs = nowNs
         }
         if telemetry.smcCh0jFresh, let c = telemetry.smcCh0j {
             self.lastKnownCh0j = c
@@ -734,10 +848,14 @@ final class DaemonService: @unchecked Sendable {
             if telemetry.smcBclmFresh, let b = telemetry.smcBclm {
                 lastKnownBclm = b
                 lastHardwareVerifiedAt = Date()
+                lastBclmVerifyNs = nowNs
             }
             if telemetry.smcCh0jFresh, let c = telemetry.smcCh0j { lastKnownCh0j = c }
         } else {
-            let verifyBclm = forceReapply || (lastKnownBclm == nil) || (controlTickCount % Self.bclmVerifyIntervalTicks == 0)
+            let verifyBclm = forceReapply
+                || (lastKnownBclm == nil)
+                || (lastBclmVerifyNs == 0)
+                || ((nowNs &- lastBclmVerifyNs) >= Self.bclmVerifyIntervalNs)
             let heatCheckThreshold: Double? = config.heatProtectionEnabled
                 ? (runtimeState.heatPaused ? config.heatProtectionResumeTempC : config.heatProtectionMaxTempC)
                 : nil
@@ -750,17 +868,39 @@ final class DaemonService: @unchecked Sendable {
                     knownCh0j: lastKnownCh0j,
                     cachedThermistors: lastThermistors,
                     heatCheckThresholdC: heatCheckThreshold,
+                    heatPaused: runtimeState.heatPaused,
                     verifyBclm: verifyBclm
                 )
             )
+            // Preserve recent SMC power/cell readings if still within TTL rather than clobbering
+            // them and busting client caches on every 3-second periodic tick.
+            let powerStillFresh = lastPowerRefreshNs != 0
+                && (nowNs &- lastPowerRefreshNs) < Self.fastStatusTTLNs
+                && telemetry.externalConnected == lastTelemetry.externalConnected
+            if powerStillFresh {
+                telemetry.batteryPowerWatts = lastTelemetry.batteryPowerWatts
+                telemetry.systemPowerWatts = lastTelemetry.systemPowerWatts
+                telemetry.adapterPowerWatts = lastTelemetry.adapterPowerWatts
+            } else {
+                lastPowerRefreshNs = 0
+                lastFullSMCRefreshNs = 0
+            }
+            if telemetry.cellVoltagesMv.isEmpty && !lastTelemetry.cellVoltagesMv.isEmpty {
+                telemetry.cellVoltagesMv = lastTelemetry.cellVoltagesMv
+                telemetry.cellDeltaMv = lastTelemetry.cellDeltaMv
+                telemetry.cellSourceIsSMC = lastTelemetry.cellSourceIsSMC
+            }
+            if telemetry.timeRemainingMin == nil && lastTelemetry.timeRemainingMin != nil
+                && telemetry.externalConnected == lastTelemetry.externalConnected
+                && telemetry.isCharging == lastTelemetry.isCharging {
+                telemetry.timeRemainingMin = lastTelemetry.timeRemainingMin
+            }
             lastFastRefreshNs = nowNs
-            // .controlLoop does not sample SMC power keys; invalidate full/power freshness so clients requesting watts sample fresh SMC power.
-            lastFullSMCRefreshNs = 0
-            lastPowerRefreshNs = 0
             if !telemetry.thermistorTempsC.isEmpty { lastThermistors = telemetry.thermistorTempsC }
             if telemetry.smcBclmFresh, let b = telemetry.smcBclm {
                 lastKnownBclm = b
                 lastHardwareVerifiedAt = Date()
+                lastBclmVerifyNs = nowNs
             }
             if telemetry.smcCh0jFresh, let c = telemetry.smcCh0j { lastKnownCh0j = c }
         }
@@ -783,7 +923,14 @@ final class DaemonService: @unchecked Sendable {
             scheduleSaveConfigLocked()
         }
         runtimeState = decision.updatedState
-        if runtimeState.lastFiredScheduleOccurrences != prevOccurrences || runtimeState.lastCalibrationOutcome != prevOutcome {
+        let savingsDeltaCycles = runtimeState.estimatedCyclesSaved - lastPersistedCyclesSaved
+        let savingsDeltaHours = runtimeState.protectedHoursOnAC - lastPersistedProtectedHours
+        if runtimeState.lastFiredScheduleOccurrences != prevOccurrences
+            || runtimeState.lastCalibrationOutcome != prevOutcome
+            || savingsDeltaCycles >= 0.01
+            || savingsDeltaHours >= 0.25 {
+            lastPersistedCyclesSaved = runtimeState.estimatedCyclesSaved
+            lastPersistedProtectedHours = runtimeState.protectedHoursOnAC
             scheduleSaveRuntimeStateLocked()
         }
 
@@ -806,6 +953,7 @@ final class DaemonService: @unchecked Sendable {
                 lastKnownBclm = Int(readback)
                 if readback == target {
                     lastHardwareVerifiedAt = Date()
+                    lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
                     DaemonLogger.info(
                         "Applied & verified SMC BCLM: \(currentBclm.map(String.init) ?? "?") -> \(target) " +
                         "[reason=\(reason), mode=\(decision.mode.rawValue), uiSoC=\(telemetry.uiSoc)%, rawSoC=\(telemetry.rawSoc)%]"
@@ -922,6 +1070,8 @@ final class DaemonService: @unchecked Sendable {
         lastTelemetry = telemetry
         lastDecision = decision
         cachedStatusPayload = nil
+        publishSharedMemoryLocked(nowNs: DispatchTime.now().uptimeNanoseconds, notifyIfChanged: !isSleeping)
+        rescheduleControlTimerLocked()
         return hardwareError
     }
 
@@ -1009,7 +1159,9 @@ final class DaemonService: @unchecked Sendable {
     private func scheduleDrainPersistLocked() {
         guard !persistScheduled else { return }
         persistScheduled = true
-        drainPersistQueueLocked()
+        persistQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+            self?.drainPersistQueueLocked()
+        }
     }
 
     private func drainPersistQueueLocked() {
@@ -1075,7 +1227,41 @@ final class DaemonService: @unchecked Sendable {
         }
     }
 
-    // MARK: - Fast Cached Status Encoding
+    // MARK: - Fast Cached Status Encoding & Shared Memory Publishing
+
+    private func publishSharedMemoryLocked(nowNs: UInt64, notifyIfChanged: Bool) {
+        guard let shm = sharedMemory else { return }
+        let uptime = uptimeSeconds(nowNs: nowNs)
+        let status = buildStatusLocked(uptimeSec: uptime)
+        let encodedStatus = VoltGuardCodec.encodeStatus(status)
+        shm.publish(
+            status: status,
+            encodedStatusJSON: encodedStatus,
+            startedAtUptimeNs: startedAtNs,
+            updatedAtUptimeNs: nowNs,
+            lastFullSMCUptimeNs: lastFullSMCRefreshNs,
+            lastPowerUptimeNs: lastPowerRefreshNs
+        )
+
+        if notifyIfChanged {
+            let fp = NotificationFingerprint(
+                configRevision: status.configRevision,
+                mode: status.mode,
+                uiSoc: status.telemetry.uiSoc,
+                externalConnected: status.telemetry.externalConnected,
+                isCharging: status.telemetry.isCharging,
+                sailingHolding: status.sailingHolding,
+                heatPaused: status.heatPaused,
+                targetBclm: status.targetBclm,
+                lastHardwareError: status.lastHardwareError,
+                calibrationPhase: status.config.calibration.phase
+            )
+            if fp != lastNotifiedFingerprint {
+                lastNotifiedFingerprint = fp
+                notify_post(VoltGuardPaths.statusChangedNotification)
+            }
+        }
+    }
 
     @inline(__always)
     private func uptimeSeconds(nowNs: UInt64) -> Int {
@@ -1107,7 +1293,10 @@ final class DaemonService: @unchecked Sendable {
             statusNote: statusNote,
             lastCalibrationOutcome: runtimeState.lastCalibrationOutcome,
             lastCalibrationEndedAt: runtimeState.lastCalibrationEndedAt,
-            lastFiredScheduleOccurrences: runtimeState.lastFiredScheduleOccurrences
+            lastFiredScheduleOccurrences: runtimeState.lastFiredScheduleOccurrences,
+            estimatedCyclesSaved: runtimeState.estimatedCyclesSaved,
+            protectedHoursOnAC: runtimeState.protectedHoursOnAC,
+            savingsTrackingSince: runtimeState.savingsTrackingSince
         )
     }
 

@@ -130,6 +130,35 @@ public protocol SMCControlling: AnyObject, Sendable {
         includeBCLM: Bool,
         includeCH0J: Bool
     ) -> SMCTelemetrySnapshot
+    func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool
+    ) -> SMCTelemetrySnapshot
+}
+
+public extension SMCControlling {
+    func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool
+    ) -> SMCTelemetrySnapshot {
+        readTelemetrySnapshot(
+            includePower: includeSystemPower || includeAdapterPower || includeBatteryPower,
+            includeThermistors: includeThermistors,
+            includeCells: includeCells,
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J
+        )
+    }
 }
 
 public final class SMCClient: SMCControlling, @unchecked Sendable {
@@ -407,15 +436,44 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         includeBCLM: Bool,
         includeCH0J: Bool
     ) -> SMCTelemetrySnapshot {
+        readTelemetrySnapshot(
+            includeSystemPower: includePower,
+            includeAdapterPower: includePower,
+            includeBatteryPower: includePower,
+            includeThermistors: includeThermistors,
+            includeCells: includeCells,
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J
+        )
+    }
+
+    public func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool
+    ) -> SMCTelemetrySnapshot {
         lock.lock()
         defer { lock.unlock() }
 
         var snap = SMCTelemetrySnapshot()
-        if includePower {
-            let p = readPowerMetricsLocked()
-            snap.systemW = p.systemW
-            snap.adapterW = p.adapterW
-            snap.batteryW = p.batteryW
+        if includeSystemPower {
+            snap.systemW = (try? readFloatValueLocked(code: FourCC.pstr, keyName: "PSTR")).flatMap { $0.isFinite ? $0 : nil }
+        }
+        if includeAdapterPower {
+            snap.adapterW = (try? readFloatValueLocked(code: FourCC.pdtr, keyName: "PDTR")).flatMap { $0.isFinite ? $0 : nil }
+        }
+        if includeBatteryPower {
+            // On MacBookPro16,1 B0AP is negative when charging and positive when discharging.
+            // Negate so returned batteryW is positive when charging and negative when discharging.
+            snap.batteryW = (try? readFloatValueLocked(code: FourCC.b0ap, keyName: "B0AP")).flatMap { raw in
+                guard raw.isFinite else { return nil }
+                let negated = -raw
+                return negated == 0.0 ? 0.0 : negated
+            }
         }
         if includeThermistors {
             snap.thermistors = readThermistorsLocked()

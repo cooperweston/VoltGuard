@@ -2,11 +2,13 @@ import Foundation
 
 public enum VoltGuardPaths {
     public static let socketPath = "/var/run/voltguard.sock"
+    public static let sharedMemoryPath = "/var/run/voltguard.shm"
+    public static let statusChangedNotification = "com.voltguard.statusChanged"
     public static let supportDir = "/Library/Application Support/VoltGuard"
     public static let configPath = "/Library/Application Support/VoltGuard/config.json"
     public static let runtimeStatePath = "/Library/Application Support/VoltGuard/runtime-state.json"
     public static let daemonLogPath = "/var/log/voltguardd.log"
-    public static let version = "1.1.0"
+    public static let version = "1.2.0"
 }
 
 public enum CH0JCapability: String, Codable, Sendable, Equatable {
@@ -641,6 +643,9 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
     public var lastCalibrationOutcome: CalibrationOutcome
     public var lastCalibrationEndedAt: Date?
     public var lastFiredScheduleOccurrences: [String: String]
+    public var estimatedCyclesSaved: Double
+    public var protectedHoursOnAC: Double
+    public var savingsTrackingSince: Date?
 
     public init(
         daemonVersion: String = VoltGuardPaths.version,
@@ -661,7 +666,10 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         statusNote: String = "",
         lastCalibrationOutcome: CalibrationOutcome = .none,
         lastCalibrationEndedAt: Date? = nil,
-        lastFiredScheduleOccurrences: [String: String] = [:]
+        lastFiredScheduleOccurrences: [String: String] = [:],
+        estimatedCyclesSaved: Double = 0,
+        protectedHoursOnAC: Double = 0,
+        savingsTrackingSince: Date? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.daemonPid = daemonPid
@@ -682,6 +690,9 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.lastCalibrationOutcome = lastCalibrationOutcome
         self.lastCalibrationEndedAt = lastCalibrationEndedAt
         self.lastFiredScheduleOccurrences = lastFiredScheduleOccurrences
+        self.estimatedCyclesSaved = estimatedCyclesSaved
+        self.protectedHoursOnAC = protectedHoursOnAC
+        self.savingsTrackingSince = savingsTrackingSince
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -689,6 +700,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         case telemetry, config, mode, targetBclm, lastAppliedBclm, lastHardwareError, lastHardwareVerifiedAt
         case sailingHolding, heatPaused, ch0jCapability, ch0jActive, statusNote
         case lastCalibrationOutcome, lastCalibrationEndedAt, lastFiredScheduleOccurrences
+        case estimatedCyclesSaved, protectedHoursOnAC, savingsTrackingSince
     }
 
     public init(from decoder: Decoder) throws {
@@ -712,5 +724,8 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.lastCalibrationOutcome = try c.decodeIfPresent(CalibrationOutcome.self, forKey: .lastCalibrationOutcome) ?? .none
         self.lastCalibrationEndedAt = try c.decodeIfPresent(Date.self, forKey: .lastCalibrationEndedAt)
         self.lastFiredScheduleOccurrences = try c.decodeIfPresent([String: String].self, forKey: .lastFiredScheduleOccurrences) ?? [:]
+        self.estimatedCyclesSaved = try c.decodeIfPresent(Double.self, forKey: .estimatedCyclesSaved) ?? 0
+        self.protectedHoursOnAC = try c.decodeIfPresent(Double.self, forKey: .protectedHoursOnAC) ?? 0
+        self.savingsTrackingSince = try c.decodeIfPresent(Date.self, forKey: .savingsTrackingSince)
     }
 }

@@ -64,14 +64,32 @@ public enum VoltGuardCodec {
             w.writeConfig(cfg)
             w.appendLiteral("}}\n")
             return w.takeData()
-        case .patchConfig, .upsertSchedule, .toggleSchedule, .deleteSchedule:
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = makeFastDateEncodingStrategy()
-            if var data = try? encoder.encode(command) {
-                data.append(0x0A)
-                return data
-            }
-            return Data("{}\n".utf8)
+        case .patchConfig(let patch):
+            var w = FastJSONWriter(capacity: 256)
+            w.appendLiteral("{\"patchConfig\":{\"_0\":")
+            w.writeConfigPatch(patch)
+            w.appendLiteral("}}\n")
+            return w.takeData()
+        case .upsertSchedule(let schedule):
+            var w = FastJSONWriter(capacity: 256)
+            w.appendLiteral("{\"upsertSchedule\":{\"_0\":")
+            w.writeSchedule(schedule)
+            w.appendLiteral("}}\n")
+            return w.takeData()
+        case .toggleSchedule(let id, let enabled):
+            var w = FastJSONWriter(capacity: 112)
+            w.appendLiteral("{\"toggleSchedule\":{\"id\":")
+            w.appendString(id.uuidString)
+            w.appendLiteral(",\"enabled\":")
+            w.appendBool(enabled)
+            w.appendLiteral("}}\n")
+            return w.takeData()
+        case .deleteSchedule(let id):
+            var w = FastJSONWriter(capacity: 96)
+            w.appendLiteral("{\"deleteSchedule\":{\"id\":")
+            w.appendString(id.uuidString)
+            w.appendLiteral("}}\n")
+            return w.takeData()
         }
     }
 
@@ -127,6 +145,20 @@ public enum VoltGuardCodec {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(IPCResponse.self, from: data)
+    }
+
+    public static func decodeStatus(from data: Data) throws -> DaemonStatus {
+        if let parsed: DaemonStatus = data.withUnsafeBytes({ raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            var reader = FastJSONReader(base: base, count: data.count)
+            return reader.parseStatusStandalone()
+        }) {
+            return parsed
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(DaemonStatus.self, from: data)
     }
 
     // MARK: - Fast ISO-8601 Date Helpers
@@ -587,6 +619,14 @@ private struct FastJSONWriter {
             }
             appendByte(0x7D)
         }
+        appendLiteral(",\"estimatedCyclesSaved\":")
+        appendDouble(s.estimatedCyclesSaved)
+        appendLiteral(",\"protectedHoursOnAC\":")
+        appendDouble(s.protectedHoursOnAC)
+        if let since = s.savingsTrackingSince {
+            appendLiteral(",\"savingsTrackingSince\":")
+            appendISO8601DateString(since)
+        }
         appendByte(0x7D)
     }
 
@@ -745,6 +785,29 @@ private struct FastJSONWriter {
         appendBool(cal.needsManualUnplug)
         appendLiteral(",\"needsManualPlugIn\":")
         appendBool(cal.needsManualPlugIn)
+        appendByte(0x7D)
+    }
+
+    mutating func writeConfigPatch(_ p: ConfigPatch) {
+        appendByte(0x7B)
+        var first = true
+        @inline(__always) func sep() {
+            if !first { appendByte(0x2C) }
+            first = false
+        }
+        if let v = p.expectedRevision { sep(); appendLiteral("\"expectedRevision\":"); appendUInt64(v) }
+        if let v = p.enabled { sep(); appendLiteral("\"enabled\":"); appendBool(v) }
+        if let v = p.chargeLimitUI { sep(); appendLiteral("\"chargeLimitUI\":"); appendInt(v) }
+        if let v = p.hardwareOffset { sep(); appendLiteral("\"hardwareOffset\":"); appendInt(v) }
+        if let v = p.sailingModeEnabled { sep(); appendLiteral("\"sailingModeEnabled\":"); appendBool(v) }
+        if let v = p.sailingDifference { sep(); appendLiteral("\"sailingDifference\":"); appendInt(v) }
+        if let v = p.sailingLowerBoundUI { sep(); appendLiteral("\"sailingLowerBoundUI\":"); appendInt(v) }
+        if let v = p.heatProtectionEnabled { sep(); appendLiteral("\"heatProtectionEnabled\":"); appendBool(v) }
+        if let v = p.heatProtectionMaxTempC { sep(); appendLiteral("\"heatProtectionMaxTempC\":"); appendDouble(v) }
+        if let v = p.heatProtectionResumeTempC { sep(); appendLiteral("\"heatProtectionResumeTempC\":"); appendDouble(v) }
+        if let v = p.topUpAutoRevertMinutes { sep(); appendLiteral("\"topUpAutoRevertMinutes\":"); appendInt(v) }
+        if let v = p.enforceOnSleepWake { sep(); appendLiteral("\"enforceOnSleepWake\":"); appendBool(v) }
+        if let v = p.preventSleepDuringActiveOps { sep(); appendLiteral("\"preventSleepDuringActiveOps\":"); appendBool(v) }
         appendByte(0x7D)
     }
 
@@ -1311,6 +1374,42 @@ private struct FastJSONReader {
             guard consume(0x7B), let (as0, al0) = readRawKeySlice(), sliceEquals(as0, al0, "_0"),
                   consume(0x3A), let cfg = parseConfig(), consume(0x7D) else { return nil }
             cmd = .updateConfig(cfg)
+        } else if sliceEquals(ks, kl, "patchConfig") {
+            guard consume(0x7B), let (as0, al0) = readRawKeySlice(), sliceEquals(as0, al0, "_0"),
+                  consume(0x3A), let patch = parseConfigPatch(), consume(0x7D) else { return nil }
+            cmd = .patchConfig(patch)
+        } else if sliceEquals(ks, kl, "upsertSchedule") {
+            guard consume(0x7B), let (as0, al0) = readRawKeySlice(), sliceEquals(as0, al0, "_0"),
+                  consume(0x3A), let sched = parseSchedule(), consume(0x7D) else { return nil }
+            cmd = .upsertSchedule(sched)
+        } else if sliceEquals(ks, kl, "toggleSchedule") {
+            guard consume(0x7B) else { return nil }
+            var id: UUID?
+            var enabled: Bool?
+            if !consume(0x7D) {
+                while true {
+                    guard let (ak, al) = readRawKeySlice(), consume(0x3A) else { return nil }
+                    if al == 2 && sliceEquals(ak, al, "id") {
+                        guard let (vs, vl) = readRawKeySlice(), let u = Self.parseUUIDBytes(base, vs, vl) else { return nil }
+                        id = u
+                    } else if al == 7 && sliceEquals(ak, al, "enabled") {
+                        guard let b = readBool() else { return nil }
+                        enabled = b
+                    } else {
+                        guard skipValue() else { return nil }
+                    }
+                    if consume(0x2C) { continue }
+                    guard consume(0x7D) else { return nil }
+                    break
+                }
+            }
+            guard let id, let enabled else { return nil }
+            cmd = .toggleSchedule(id: id, enabled: enabled)
+        } else if sliceEquals(ks, kl, "deleteSchedule") {
+            guard consume(0x7B), let (as0, al0) = readRawKeySlice(), sliceEquals(as0, al0, "id"),
+                  consume(0x3A), let (vs, vl) = readRawKeySlice(), let id = Self.parseUUIDBytes(base, vs, vl),
+                  consume(0x7D) else { return nil }
+            cmd = .deleteSchedule(id: id)
         } else {
             return nil
         }
@@ -1365,6 +1464,13 @@ private struct FastJSONReader {
         return IPCResponse(ok: okVal, error: error, status: status, message: message)
     }
 
+    mutating func parseStatusStandalone() -> DaemonStatus? {
+        guard let st = parseDaemonStatus() else { return nil }
+        skipWS()
+        guard pos == count else { return nil }
+        return st
+    }
+
     mutating func parseDaemonStatus() -> DaemonStatus? {
         guard consume(0x7B) else { return nil }
         var daemonVersion = VoltGuardPaths.version
@@ -1386,6 +1492,9 @@ private struct FastJSONReader {
         var lastCalibrationOutcome: CalibrationOutcome = .none
         var lastCalibrationEndedAt: Date? = nil
         var lastFiredScheduleOccurrences: [String: String] = [:]
+        var estimatedCyclesSaved: Double = 0
+        var protectedHoursOnAC: Double = 0
+        var savingsTrackingSince: Date? = nil
 
         if !consume(0x7D) {
             while true {
@@ -1436,6 +1545,20 @@ private struct FastJSONReader {
                 case 17 where sliceEquals(ks, kl, "lastHardwareError"):
                     let r = readOptionalString(); guard r.ok else { return nil }
                     lastHardwareError = r.value
+                case 18 where sliceEquals(ks, kl, "protectedHoursOnAC"):
+                    guard let v = readDouble() else { return nil }
+                    protectedHoursOnAC = v
+                case 20 where sliceEquals(ks, kl, "estimatedCyclesSaved"):
+                    guard let v = readDouble() else { return nil }
+                    estimatedCyclesSaved = v
+                case 20 where sliceEquals(ks, kl, "savingsTrackingSince"):
+                    skipWS()
+                    if consumeNull() {
+                        savingsTrackingSince = nil
+                    } else {
+                        guard let d = readISO8601Date() else { return nil }
+                        savingsTrackingSince = d
+                    }
                 case 22 where sliceEquals(ks, kl, "lastHardwareVerifiedAt"):
                     skipWS()
                     if consumeNull() {
@@ -1487,7 +1610,10 @@ private struct FastJSONReader {
             statusNote: statusNote,
             lastCalibrationOutcome: lastCalibrationOutcome,
             lastCalibrationEndedAt: lastCalibrationEndedAt,
-            lastFiredScheduleOccurrences: lastFiredScheduleOccurrences
+            lastFiredScheduleOccurrences: lastFiredScheduleOccurrences,
+            estimatedCyclesSaved: estimatedCyclesSaved,
+            protectedHoursOnAC: protectedHoursOnAC,
+            savingsTrackingSince: savingsTrackingSince
         )
     }
 
@@ -1651,6 +1777,56 @@ private struct FastJSONReader {
                 t.hasTemperatureReading = (t.temperatureC > 0 || !t.thermistorTempsC.isEmpty)
             }
             return t
+        }
+    }
+
+    mutating func parseConfigPatch() -> ConfigPatch? {
+        guard consume(0x7B) else { return nil }
+        var p = ConfigPatch()
+        if consume(0x7D) { return p }
+        while true {
+            guard let (ks, kl) = readRawKeySlice(), consume(0x3A) else { return nil }
+            switch kl {
+            case 7 where sliceEquals(ks, kl, "enabled"):
+                skipWS()
+                if !consumeNull() { guard let b = readBool() else { return nil }; p.enabled = b }
+            case 13 where sliceEquals(ks, kl, "chargeLimitUI"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; p.chargeLimitUI = r.value
+            case 14 where sliceEquals(ks, kl, "hardwareOffset"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; p.hardwareOffset = r.value
+            case 16 where sliceEquals(ks, kl, "expectedRevision"):
+                skipWS()
+                if !consumeNull() { guard let v = readInt64(), v >= 0 else { return nil }; p.expectedRevision = UInt64(v) }
+            case 17 where sliceEquals(ks, kl, "sailingDifference"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; p.sailingDifference = r.value
+            case 18 where sliceEquals(ks, kl, "sailingModeEnabled"):
+                skipWS()
+                if !consumeNull() { guard let b = readBool() else { return nil }; p.sailingModeEnabled = b }
+            case 18 where sliceEquals(ks, kl, "enforceOnSleepWake"):
+                skipWS()
+                if !consumeNull() { guard let b = readBool() else { return nil }; p.enforceOnSleepWake = b }
+            case 19 where sliceEquals(ks, kl, "sailingLowerBoundUI"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; p.sailingLowerBoundUI = r.value
+            case 21 where sliceEquals(ks, kl, "heatProtectionEnabled"):
+                skipWS()
+                if !consumeNull() { guard let b = readBool() else { return nil }; p.heatProtectionEnabled = b }
+            case 22 where sliceEquals(ks, kl, "topUpAutoRevertMinutes"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; p.topUpAutoRevertMinutes = r.value
+            case 22 where sliceEquals(ks, kl, "heatProtectionMaxTempC"):
+                skipWS()
+                if !consumeNull() { guard let v = readDouble() else { return nil }; p.heatProtectionMaxTempC = v }
+            case 25 where sliceEquals(ks, kl, "heatProtectionResumeTempC"):
+                skipWS()
+                if !consumeNull() { guard let v = readDouble() else { return nil }; p.heatProtectionResumeTempC = v }
+            case 27 where sliceEquals(ks, kl, "preventSleepDuringActiveOps"):
+                skipWS()
+                if !consumeNull() { guard let b = readBool() else { return nil }; p.preventSleepDuringActiveOps = b }
+            default:
+                guard skipValue() else { return nil }
+            }
+            if consume(0x2C) { continue }
+            guard consume(0x7D) else { return nil }
+            return p
         }
     }
 

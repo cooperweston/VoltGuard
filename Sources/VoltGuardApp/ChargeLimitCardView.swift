@@ -81,8 +81,8 @@ struct ChargeLimitCardView: View {
                     Spacer()
                     Text("100%")
                 }
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(VoltGuardColors.mutedText)
                 .monospacedDigit()
                 .accessibilityHidden(true)
             }

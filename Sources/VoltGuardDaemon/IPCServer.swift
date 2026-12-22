@@ -41,6 +41,7 @@ final class IPCServer: @unchecked Sendable {
         let fd: Int32
         let peerUid: uid_t
         let peerGid: gid_t
+        let isRootOrAdmin: Bool
         var readSource: DispatchSourceRead?
         var writeSource: DispatchSourceWrite?
         var writeSourceResumed = false
@@ -50,10 +51,11 @@ final class IPCServer: @unchecked Sendable {
         var closeAfterWrite = false
         var fdClosed = false
 
-        init(fd: Int32, peerUid: uid_t, peerGid: gid_t) {
+        init(fd: Int32, peerUid: uid_t, peerGid: gid_t, isRootOrAdmin: Bool) {
             self.fd = fd
             self.peerUid = peerUid
             self.peerGid = peerGid
+            self.isRootOrAdmin = isRootOrAdmin
             self.readBuffer.reserveCapacity(512)
             self.writeBuffer.reserveCapacity(2048)
         }
@@ -65,10 +67,8 @@ final class IPCServer: @unchecked Sendable {
         return st.st_uid
     }
 
-    private static func isAuthorizedForMutation(uid: uid_t, gid: gid_t) -> Bool {
-        if uid == 0 { return true }
-        if let consoleUid = activeConsoleUid(), uid == consoleUid { return true }
-        if gid == 80 { return true } // macOS admin group
+    private static func checkRootOrAdmin(uid: uid_t, gid: gid_t) -> Bool {
+        if uid == 0 || gid == 80 { return true } // root or macOS admin group
 
         var pwd = passwd()
         var resultPtr: UnsafeMutablePointer<passwd>?
@@ -98,6 +98,12 @@ final class IPCServer: @unchecked Sendable {
         for i in 0..<checkCount {
             if groups[i] == 80 { return true }
         }
+        return false
+    }
+
+    private static func isAuthorizedForMutation(_ conn: ClientConnection) -> Bool {
+        if conn.isRootOrAdmin { return true }
+        if let consoleUid = activeConsoleUid(), conn.peerUid == consoleUid { return true }
         return false
     }
 
@@ -258,7 +264,12 @@ final class IPCServer: @unchecked Sendable {
                 continue
             }
 
-            let conn = ClientConnection(fd: clientFd, peerUid: peerUid, peerGid: peerGid)
+            let conn = ClientConnection(
+                fd: clientFd,
+                peerUid: peerUid,
+                peerGid: peerGid,
+                isRootOrAdmin: Self.checkRootOrAdmin(uid: peerUid, gid: peerGid)
+            )
             let readSource = DispatchSource.makeReadSource(fileDescriptor: clientFd, queue: ioQueue)
             readSource.setEventHandler { [weak self, weak conn] in
                 guard let self, let conn else { return }
@@ -360,7 +371,7 @@ final class IPCServer: @unchecked Sendable {
         let payload: Data
         do {
             let command = try VoltGuardCodec.decodeCommand(from: lineData)
-            if command.isMutating && !Self.isAuthorizedForMutation(uid: conn.peerUid, gid: conn.peerGid) {
+            if command.isMutating && !Self.isAuthorizedForMutation(conn) {
                 DaemonLogger.warn("Rejected unauthorized mutating IPC command from uid=\(conn.peerUid)")
                 let errResp = IPCResponse(ok: false, error: "Unauthorized peer (uid \(conn.peerUid))")
                 payload = VoltGuardCodec.encodeResponse(errResp, appendNewline: true)

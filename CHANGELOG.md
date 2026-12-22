@@ -4,6 +4,27 @@ All notable changes to VoltGuard are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-22
+
+### Added
+- **Zero-Syscall Shared Memory Snapshot (`mmap` SeqLock) & Darwin Push Notifications:** Added `CVoltGuardAtomics` and `SharedMemorySnapshot` (`/var/run/voltguard.shm`) so `voltguardd` publishes lock-free telemetry snapshots and posts deduplicated `com.voltguard.statusChanged` Darwin notifications on state transitions. `VoltGuardApp` seeds immediately from shared memory on launch and receives instant push updates without idle socket polling; `voltguard status` uses the same fast path when a fresh full-SMC snapshot is available.
+- **Native macOS 26 Liquid Glass Popover:** Upgraded `AppearanceAwarePopoverContainer` to use `NSGlassEffectView` on macOS 26+ with automatic fallback to `NSVisualEffectView(.popover)` on macOS 14–15 and full Reduce Transparency support, paired with higher-contrast semantic label/badge tones (`VoltGuardColors.secondaryText`, `mutedText`, and tuned Light Mode amber/red).
+- **Lifetime Battery Savings Tracking:** Added cumulative `estimatedCyclesSaved`, `protectedHoursOnAC`, and `savingsTrackingSince` tracking in `BatteryController` / `ControllerRuntimeState` (persisted across restarts and surfaced under **Settings → Advanced → About VoltGuard → Lifetime Stats**).
+- **Full Zero-Reflection `FastJSON` Command Coverage:** Added hand-written `FastJSON` encoders and decoders for `patchConfig`, `upsertSchedule`, `toggleSchedule`, `deleteSchedule`, and standalone `DaemonStatus` payloads (including the new lifetime savings fields).
+
+### Changed
+- **Adaptive Event-Driven Daemon Control Loop:** Replaced the fixed 3-second daemon timer with an adaptive deadline timer (up to 30 s steady state, 60 s during sleep, 3 s during active calibration/discharge/heat/charging top-up, and exact wakeups at enabled schedule boundaries) while preserving instant `IOPSNotification` plug/unplug reactions.
+- **Lower IOKit & SMC Overhead:** Cached `BatteryData` across unchanged lightweight control-loop ticks, skipped unneeded `TimeRemaining`/`CellVoltage`/`PowerTelemetryData` reads during background ticks, skipped SMC `PDTR` reads when unplugged, and gated background SMC thermistor polling on proximity to the heat threshold (within 4 °C), active heat pause, missing IOKit temperature, or 60-second BCLM verification ticks.
+- **Faster Schedule Catch-Up & IPC Authorization:** Reduced wake schedule catch-up from minute-by-minute scanning to O(schedules) across spanned local calendar days, cached root/admin membership per IPC connection on accept, and coalesced config/runtime-state disk writes with a 50 ms debounce.
+- **UI Rendering & Menu Bar Efficiency:** Isolated `HeaderDisplayModel` observers in `PopoverContentView` and `SettingsWindowView` so 0.1 W power ticks no longer re-evaluate control surfaces or `NavigationSplitView`, cached rendered menu bar template icons, diffed `NSStatusBarButton` updates, and replaced per-call ICU `MeasurementFormatter` allocations in `VoltGuardFormatters.temperature`.
+- **Uninstaller Cleanup:** Updated `scripts/uninstall.sh` to remove `/var/run/voltguard.shm`.
+
+### Fixed
+- Fixed `SharedMemoryReader` to automatically remap `/var/run/voltguard.shm` onto a new inode after a clean daemon restart instead of staying pinned to the unlinked previous mapping.
+- Hardened `/var/run/voltguard.shm` creation (`O_NOFOLLOW` + `fstat` ownership/link/mode checks) before modifying permissions or truncating.
+- Fixed schedule wake catch-up across DST spring-forward and fall-back transitions (including repeated local-minute wakes).
+- Preserved fresh SMC power, cell voltage, and time-remaining telemetry across periodic control-loop ticks rather than clearing client power caches prematurely.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

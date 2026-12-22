@@ -61,10 +61,14 @@ struct PowerFlowHeaderView: View {
         return parts.isEmpty ? nil : parts.joined(separator: "  ")
     }
 
+    private var isTemperatureAlert: Bool {
+        s.heatProtectionEnabled && s.temperatureC >= s.heatMaxTempC - 3.0
+    }
+
     private var temperatureTint: Color {
         if s.heatProtectionEnabled && s.temperatureC >= s.heatMaxTempC { return VoltGuardColors.red }
         if s.heatProtectionEnabled && s.temperatureC >= s.heatMaxTempC - 3.0 { return VoltGuardColors.amber }
-        return .secondary
+        return VoltGuardColors.secondaryText
     }
 
     private var batteryFlowText: String {
@@ -77,7 +81,7 @@ struct PowerFlowHeaderView: View {
     private var batteryFlowTint: Color {
         if s.batteryPowerWatts > 0.3 { return VoltGuardColors.green }
         if s.batteryPowerWatts < -0.3 { return VoltGuardColors.amber }
-        return .secondary
+        return .primary
     }
 
     var body: some View {
@@ -138,8 +142,8 @@ struct PowerFlowHeaderView: View {
 
                             if let detail = secondaryDetailLine {
                                 Text(detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(VoltGuardColors.secondaryText)
                                     .monospacedDigit()
                                     .lineLimit(1)
                             }
@@ -153,15 +157,22 @@ struct PowerFlowHeaderView: View {
                                     .font(.caption2.weight(.semibold))
                                     .accessibilityHidden(true)
                                 Text(VoltGuardFormatters.temperature(s.temperatureC))
-                                    .font(.caption.weight(.medium))
+                                    .font(.caption.weight(.semibold))
                                     .monospacedDigit()
                             }
                             .foregroundStyle(temperatureTint)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(temperatureTint.opacity(0.12))
+                                    .fill(isTemperatureAlert ? temperatureTint.opacity(0.16) : Color.primary.opacity(0.08))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(
+                                                isTemperatureAlert ? temperatureTint.opacity(0.32) : Color.primary.opacity(0.10),
+                                                lineWidth: 0.6
+                                            )
+                                    )
                             )
                             .accessibilityLabel("Battery temperature")
                             .accessibilityValue(VoltGuardFormatters.temperature(s.temperatureC))
@@ -215,7 +226,7 @@ struct PowerFlowHeaderView: View {
                         title: "Adapter",
                         value: s.externalConnected ? VoltGuardFormatters.watts(s.adapterPowerWatts) : "Unplugged",
                         symbol: "powerplug.fill",
-                        tint: s.externalConnected ? .primary : .secondary
+                        tint: s.externalConnected ? .primary : VoltGuardColors.secondaryText
                     )
                     Divider()
                         .frame(height: 24)
@@ -242,8 +253,8 @@ struct PowerFlowHeaderView: View {
                         Text("Raw \(VoltGuardFormatters.percent(s.rawSoc))")
                         Text("BCLM \(s.liveBclm.map(String.init) ?? "--")")
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VoltGuardColors.secondaryText)
                     .monospacedDigit()
 
                     Spacer(minLength: 4)
@@ -256,8 +267,8 @@ struct PowerFlowHeaderView: View {
                             Text("\(s.cycleCount) cycles")
                         }
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VoltGuardColors.secondaryText)
                     .monospacedDigit()
                 }
             }
@@ -268,12 +279,12 @@ struct PowerFlowHeaderView: View {
         VStack(spacing: 2) {
             HStack(spacing: 3) {
                 Image(systemName: symbol)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VoltGuardColors.secondaryText)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VoltGuardColors.secondaryText)
             }
             Text(value)
                 .font(.caption.weight(.semibold))

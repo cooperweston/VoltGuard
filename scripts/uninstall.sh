@@ -90,6 +90,7 @@ fi
 rm -f /usr/local/bin/voltguard
 rm -rf /Applications/VoltGuard.app
 rm -f /var/run/voltguard.sock
+rm -f /var/run/voltguard.shm
 
 if [[ "${PURGE_CONFIG}" == true ]]; then
     echo "==> Purging configuration and logs..."

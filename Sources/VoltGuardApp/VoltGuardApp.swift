@@ -63,6 +63,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindowController: SettingsWindowController!
     private nonisolated(unsafe) var reopenObserver: NSObjectProtocol?
 
+    private struct StatusIconState: Equatable {
+        let soc: Int
+        let mode: OperatingMode
+        let connectionState: ConnectionState
+        let limitUI: Int
+        let limitEnabled: Bool
+        let accessibilityText: String
+    }
+    private var lastStatusIconState: StatusIconState?
+    private var lastStatusTitleText: String?
+    private var lastStatusTooltip: String?
+
     private static let menuBarFont: NSFont = {
         let base = NSFont.menuBarFont(ofSize: 0)
         let descriptor = base.fontDescriptor.addingAttributes([
@@ -335,16 +347,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         let mb = viewModel.menuBarModel
 
-        let img = MenuBarBatteryIconRenderer.makeTemplateImage(
+        let nextIconState = StatusIconState(
             soc: mb.uiSoc,
             mode: mb.mode,
             connectionState: mb.connectionState,
             limitUI: mb.limitUI,
-            isLimitEnabled: mb.limitEnabled
+            limitEnabled: mb.limitEnabled,
+            accessibilityText: mb.accessibilityText
         )
-        img.accessibilityDescription = mb.accessibilityText
-        button.image = img
-        button.toolTip = mb.tooltipText
+        if lastStatusIconState != nextIconState {
+            lastStatusIconState = nextIconState
+            let img = MenuBarBatteryIconRenderer.makeTemplateImage(
+                soc: mb.uiSoc,
+                mode: mb.mode,
+                connectionState: mb.connectionState,
+                limitUI: mb.limitUI,
+                isLimitEnabled: mb.limitEnabled
+            )
+            img.accessibilityDescription = mb.accessibilityText
+            button.image = img
+        }
+
+        if lastStatusTooltip != mb.tooltipText {
+            lastStatusTooltip = mb.tooltipText
+            button.toolTip = mb.tooltipText
+        }
 
         // Render icon, optional percentage, and optional watts cleanly with NO middot (·) separator.
         var parts: [String] = []
@@ -354,27 +381,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if viewModel.showWattsInMenuBar, let watts = mb.wattsText {
             parts.append(watts)
         }
+        let nextTitleText = parts.joined(separator: " ")
+        guard lastStatusTitleText != nextTitleText else { return }
+        let wasEmpty = lastStatusTitleText?.isEmpty ?? true
+        lastStatusTitleText = nextTitleText
 
-        if parts.isEmpty {
+        if nextTitleText.isEmpty {
             button.imagePosition = .imageOnly
             button.title = ""
             button.attributedTitle = NSAttributedString()
-            statusItem.length = NSStatusItem.variableLength
+            if !wasEmpty {
+                statusItem.length = NSStatusItem.variableLength
+            }
         } else {
-            button.imagePosition = .imageLeading
+            if wasEmpty {
+                button.imagePosition = .imageLeading
+            }
             // NSStatusBarButtonCell already inserts standard spacing between image and title,
             // and Self.menuBarFont uses monospaced digits so NSStatusItem.variableLength stays
             // tight, stable, and aligned with neighboring macOS menu bar items.
-            let text = parts.joined(separator: " ")
             let attr = NSAttributedString(
-                string: text,
+                string: nextTitleText,
                 attributes: [
                     .font: Self.menuBarFont,
                     .baselineOffset: -1.0,
                 ]
             )
             button.attributedTitle = attr
-            statusItem.length = NSStatusItem.variableLength
         }
     }
 }
@@ -392,37 +425,111 @@ private final class VoltGuardPanel: NSPanel {
     }
 }
 
-/// Appearance-aware popover backdrop supporting Light/Dark live switching, a dedicated opaque
-/// backing view for Reduce Transparency, continuous squircle corners, and a hairline inner rim.
+/// Appearance-aware popover backdrop using native macOS 26 Liquid Glass (`NSGlassEffectView`)
+/// when available, falling back to `NSVisualEffectView(.popover)` on macOS 14–15, with a
+/// dedicated opaque backing view when Reduce Transparency is enabled.
 private final class AppearanceAwarePopoverContainer: NSView {
-    private let effectView: NSVisualEffectView
+    private static var popoverCornerRadius: CGFloat {
+        if #available(macOS 26.0, *) { return 22 }
+        return 14
+    }
+
+    private var glassEffectViewStorage: AnyObject?
+    private var legacyEffectView: NSVisualEffectView?
     private let opaqueBackdropView: NSView
+    private weak var embeddedContentView: NSView?
 
     override init(frame frameRect: NSRect) {
-        self.effectView = NSVisualEffectView(frame: frameRect)
         self.opaqueBackdropView = NSView(frame: frameRect)
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 14
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
 
-        effectView.material = .popover
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.autoresizingMask = [.width, .height]
-        addSubview(effectView)
+        let radius = Self.popoverCornerRadius
 
         opaqueBackdropView.wantsLayer = true
+        opaqueBackdropView.layer?.cornerRadius = radius
+        opaqueBackdropView.layer?.cornerCurve = .continuous
+        opaqueBackdropView.layer?.masksToBounds = true
         opaqueBackdropView.autoresizingMask = [.width, .height]
         opaqueBackdropView.isHidden = true
         addSubview(opaqueBackdropView)
+
+        if #available(macOS 26.0, *) {
+            // Native macOS 26 Tahoe Liquid Glass (same frosted refractive surface & specular rim as Sound / OneDrive)
+            layer?.masksToBounds = false
+            let glass = NSGlassEffectView(frame: frameRect)
+            glass.style = .regular
+            glass.cornerRadius = radius
+            glass.autoresizingMask = [.width, .height]
+            addSubview(glass)
+            self.glassEffectViewStorage = glass
+        } else {
+            layer?.cornerRadius = radius
+            layer?.cornerCurve = .continuous
+            layer?.masksToBounds = true
+
+            let effect = NSVisualEffectView(frame: frameRect)
+            effect.material = .popover
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.autoresizingMask = [.width, .height]
+            addSubview(effect)
+            self.legacyEffectView = effect
+        }
 
         updateAppearanceColors()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func setPopoverContentView(_ view: NSView) {
+        self.embeddedContentView = view
+        let radius = Self.popoverCornerRadius
+        view.wantsLayer = true
+        view.layer?.cornerRadius = radius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+        view.autoresizingMask = [.width, .height]
+        attachEmbeddedContent(reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+    }
+
+    private func attachEmbeddedContent(reduceTransparency: Bool) {
+        guard let content = embeddedContentView else { return }
+        if #available(macOS 26.0, *), let glass = glassEffectViewStorage as? NSGlassEffectView {
+            if reduceTransparency {
+                if glass.contentView === content {
+                    glass.contentView = nil
+                }
+                if content.superview !== opaqueBackdropView {
+                    content.removeFromSuperview()
+                    content.frame = opaqueBackdropView.bounds
+                    opaqueBackdropView.addSubview(content)
+                }
+            } else {
+                if glass.contentView !== content {
+                    content.removeFromSuperview()
+                    content.frame = glass.bounds
+                    glass.contentView = content
+                }
+            }
+        } else {
+            if content.superview !== self {
+                content.frame = bounds
+                addSubview(content)
+            }
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        opaqueBackdropView.frame = bounds
+        if #available(macOS 26.0, *), let glass = glassEffectViewStorage as? NSGlassEffectView {
+            glass.frame = bounds
+        }
+        legacyEffectView?.frame = bounds
+        embeddedContentView?.frame = bounds
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -435,15 +542,30 @@ private final class AppearanceAwarePopoverContainer: NSView {
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.effectView.isHidden = reduceTransparency
-            self.opaqueBackdropView.isHidden = !reduceTransparency
-            if reduceTransparency {
-                self.opaqueBackdropView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            if #available(macOS 26.0, *), let glass = self.glassEffectViewStorage as? NSGlassEffectView {
+                glass.isHidden = reduceTransparency
+                self.opaqueBackdropView.isHidden = !reduceTransparency
+                if reduceTransparency {
+                    self.opaqueBackdropView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+                    self.opaqueBackdropView.layer?.borderWidth = highContrast ? 1.0 : 0.5
+                    self.opaqueBackdropView.layer?.borderColor = NSColor.separatorColor
+                        .withAlphaComponent(highContrast ? 0.85 : 0.45)
+                        .cgColor
+                } else {
+                    self.opaqueBackdropView.layer?.borderWidth = 0
+                }
+                self.attachEmbeddedContent(reduceTransparency: reduceTransparency)
+            } else {
+                self.legacyEffectView?.isHidden = reduceTransparency
+                self.opaqueBackdropView.isHidden = !reduceTransparency
+                if reduceTransparency {
+                    self.opaqueBackdropView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+                }
+                self.layer?.borderWidth = highContrast ? 1.0 : 0.5
+                self.layer?.borderColor = NSColor.separatorColor
+                    .withAlphaComponent(highContrast ? 0.85 : 0.45)
+                    .cgColor
             }
-            self.layer?.borderWidth = highContrast ? 1.0 : 0.5
-            self.layer?.borderColor = NSColor.separatorColor
-                .withAlphaComponent(highContrast ? 0.85 : 0.45)
-                .cgColor
         }
     }
 }
@@ -451,11 +573,6 @@ private final class AppearanceAwarePopoverContainer: NSView {
 private final class SizingHostingView<Content: View>: NSHostingView<Content> {
     var onIntrinsicSizeInvalidated: (() -> Void)?
     private var lastObservedFittingHeight: CGFloat = 0
-
-    override func invalidateIntrinsicContentSize() {
-        super.invalidateIntrinsicContentSize()
-        onIntrinsicSizeInvalidated?()
-    }
 
     override func layout() {
         super.layout()
@@ -571,7 +688,7 @@ private final class PopoverPanelController: NSObject, NSWindowDelegate {
         documentView.wantsLayer = true
         documentView.addSubview(contentHostingView)
         scrollView.documentView = documentView
-        containerView.addSubview(scrollView)
+        containerView.setPopoverContentView(scrollView)
     }
 
     private func attachObservers() {

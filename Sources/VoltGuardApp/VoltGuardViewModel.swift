@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import IOKit.ps
+import notify
 import ServiceManagement
 import SwiftUI
 import VoltGuardCore
@@ -292,6 +293,9 @@ final class TelemetryDisplayModel: ObservableObject {
         var limitEnabled: Bool = true
         var topUpActive: Bool = false
         var isReadOnlyFallback: Bool = false
+        var estimatedCyclesSaved: Double = 0
+        var protectedHoursOnAC: Double = 0
+        var savingsTrackingSince: Date? = nil
     }
 
     @Published var snapshot = Snapshot()
@@ -323,6 +327,9 @@ final class TelemetryDisplayModel: ObservableObject {
             next.limitEnabled = status.config.enabled
             next.topUpActive = status.config.topUpActive
             next.isReadOnlyFallback = false
+            next.estimatedCyclesSaved = status.estimatedCyclesSaved
+            next.protectedHoursOnAC = status.protectedHoursOnAC
+            next.savingsTrackingSince = status.savingsTrackingSince
             lastUpdatedAt = ts
         } else if let fallback = localFallback {
             var t = fallback
@@ -378,13 +385,17 @@ final class VoltGuardViewModel {
     private var scrollSafetyTask: Task<Void, Never>?
 
     private let ipcConnection = VoltGuardIPCConnection()
+    private let sharedMemory = SharedMemoryReader()
     private let ipcQueue = DispatchQueue(label: "com.voltguard.app.ipc", qos: .userInteractive)
     private let localBatteryReader = BatteryReader()
 
     private nonisolated(unsafe) var pollTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
     private nonisolated(unsafe) var powerSourceRunLoopSource: CFRunLoopSource?
+    private nonisolated(unsafe) var notifyToken: Int32 = 0
+    private nonisolated(unsafe) var hasNotifyToken: Bool = false
     private var lastPowerWakeupNs: UInt64 = 0
+    private var lastObservedShmSeq: UInt64 = 0
 
     static let showPercentageDefaultsKey = "showPercentageInMenuBar"
     static let showWattsDefaultsKey = "showWattsInMenuBar"
@@ -411,11 +422,18 @@ final class VoltGuardViewModel {
         }
         refreshLaunchAtLoginStatus()
 
-        // Seed immediate read-only local SoC so the menu bar shows a real battery level while connecting
-        localFallbackTelemetry = localBatteryReader.readTelemetry(smc: nil, ch0jCapability: .unknown, strategy: .fast(knownBclm: nil, knownCh0j: nil, cachedThermistors: [:]))
-        pushToActiveModels(forceAll: true)
+        // Seed immediate status from zero-syscall mmap snapshot if daemon is already live;
+        // otherwise seed read-only local SoC so the menu bar never flashes 0% while connecting.
+        if let (snap, status) = sharedMemory.readStatus(maxAgeNs: 45_000_000_000) {
+            lastObservedShmSeq = snap.seq
+            handleConfirmedStatus(status)
+        } else {
+            localFallbackTelemetry = localBatteryReader.readTelemetry(smc: nil, ch0jCapability: .unknown, strategy: .fast(knownBclm: nil, knownCh0j: nil, cachedThermistors: [:]))
+            pushToActiveModels(forceAll: true)
+        }
 
         installPowerSourceNotification()
+        installDaemonPushNotification()
         startPolling()
     }
 
@@ -425,6 +443,11 @@ final class VoltGuardViewModel {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
             powerSourceRunLoopSource = nil
         }
+        if hasNotifyToken {
+            notify_cancel(notifyToken)
+            hasNotifyToken = false
+        }
+        sharedMemory.close()
         ipcConnection.closeConnection()
     }
 
@@ -592,13 +615,40 @@ final class VoltGuardViewModel {
         }
     }
 
-    // MARK: - Event-Driven IOKit Power Source Notifications
+    // MARK: - Event-Driven IOKit Power Source & Daemon Push Notifications
 
     private func installPowerSourceNotification() {
         let context = Unmanaged.passUnretained(self).toOpaque()
         if let src = IOPSNotificationCreateRunLoopSource(appPowerSourceCallback, context)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             self.powerSourceRunLoopSource = src
+        }
+    }
+
+    private func installDaemonPushNotification() {
+        var token: Int32 = 0
+        let status = notify_register_dispatch(
+            VoltGuardPaths.statusChangedNotification,
+            &token,
+            DispatchQueue.main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDaemonStatusPush()
+            }
+        }
+        if status == NOTIFY_STATUS_OK {
+            self.notifyToken = token
+            self.hasNotifyToken = true
+        }
+    }
+
+    private func handleDaemonStatusPush() {
+        // Zero-syscall mmap SeqLock read (~6 µs) whenever voltguardd publishes a meaningful state transition.
+        if let (snap, status) = sharedMemory.readStatus(maxAgeNs: 45_000_000_000) {
+            if snap.seq != lastObservedShmSeq {
+                lastObservedShmSeq = snap.seq
+                handleConfirmedStatus(status)
+            }
         }
     }
 
@@ -611,7 +661,7 @@ final class VoltGuardViewModel {
         }
     }
 
-    // MARK: - Adaptive Polling
+    // MARK: - Adaptive Event-Driven Polling
 
     private var currentPollIntervalNs: UInt64 {
         if isPopoverVisible || isSettingsWindowVisible {
@@ -620,7 +670,9 @@ final class VoltGuardViewModel {
         if configModel.showWattsInMenuBar {
             return 3_000_000_000
         }
-        return 10_000_000_000
+        // When idle with watts hidden, daemon push notifications + mmap deliver instant updates;
+        // this 30s interval only serves as a lightweight liveness check.
+        return 30_000_000_000
     }
 
     func startPolling() {
@@ -666,6 +718,36 @@ final class VoltGuardViewModel {
         let needPowerOnly = !needFullStatus
             && configModel.showWattsInMenuBar
             && configModel.menuBarPowerMetric != .battery
+        let needLiveBatteryWatts = !needFullStatus
+            && !needPowerOnly
+            && configModel.showWattsInMenuBar
+
+        // Fast zero-syscall mmap read path:
+        // 1. Idle menu-bar status (watts hidden): read directly from shared memory if alive & fresh (<=45s).
+        // 2. Menu-bar battery watts visible (windows closed): only reuse shared memory if <=2s old so
+        //    3-second watt polls stay fresh instead of showing a 30s steady-state daemon snapshot.
+        // 3. Full status (non-forced): reuse shared memory directly if full SMC snapshot is <1.5s old.
+        if !forceFull {
+            if !needFullStatus && !needPowerOnly {
+                let maxAgeNs: UInt64 = needLiveBatteryWatts ? 2_000_000_000 : 45_000_000_000
+                if let (snap, status) = sharedMemory.readStatus(maxAgeNs: maxAgeNs) {
+                    lastObservedShmSeq = snap.seq
+                    handleConfirmedStatus(status)
+                    return
+                }
+            } else if needFullStatus {
+                if let (snap, status) = sharedMemory.readStatus(
+                    maxAgeNs: 5_000_000_000,
+                    requireFreshFullSMC: true,
+                    fullSMCTTLNs: 1_500_000_000
+                ) {
+                    lastObservedShmSeq = snap.seq
+                    handleConfirmedStatus(status)
+                    return
+                }
+            }
+        }
+
         let command: IPCCommand = needFullStatus
             ? .getStatus
             : (needPowerOnly ? .getMenuBarPowerStatus : .getMenuBarStatus)

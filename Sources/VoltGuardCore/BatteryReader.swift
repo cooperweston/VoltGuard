@@ -10,12 +10,15 @@ public enum SMCReadStrategy: Sendable {
     case fast(knownBclm: Int?, knownCh0j: Int?, cachedThermistors: [String: Double])
     /// Lightweight menu-bar power read — reads ONLY SMC power keys (PSTR/PDTR/B0AP), no thermistors/cells/BCLM/CH0J.
     case powerOnly(knownBclm: Int?, knownCh0j: Int?, cachedThermistors: [String: Double])
-    /// Uniform control-loop read: samples SMC thermistors whenever heat protection is active, plus BCLM/CH0J when verifying.
+    /// Control-loop read: uses fast IOKit temperature and only samples SMC thermistors when approaching
+    /// `heatCheckThresholdC` (within 4°C safety margin), while heat-paused, if IOKit temperature is missing,
+    /// or during periodic BCLM verification ticks.
     case controlLoop(
         knownBclm: Int?,
         knownCh0j: Int?,
         cachedThermistors: [String: Double],
         heatCheckThresholdC: Double?,
+        heatPaused: Bool = false,
         verifyBclm: Bool
     )
 }
@@ -39,6 +42,16 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
     private var cachedAdapterName: String = "None"
     private var cachedAdapterVoltageMv: Int = 0
     private var cachedAdapterCurrentMa: Int = 0
+
+    // Cached BatteryData fields reused during lightweight controlLoop ticks when LegacyBatteryInfo is unchanged
+    private var lastLegacyCurrent: Int?
+    private var lastLegacyCapacity: Int?
+    private var lastLegacyFlags: Int?
+    private var lastBatteryDataReadNs: UInt64 = 0
+    private var cachedUiSoc: Int?
+    private var cachedRawSoc: Int?
+    private var cachedBatteryDataSysPower: Double?
+    private var cachedBatteryDataAdpPower: Double?
 
     // Pre-allocated CFString keys to avoid repeated String -> CFString bridging
     private nonisolated(unsafe) static let kLegacyBatteryInfo: CFString = "LegacyBatteryInfo" as CFString
@@ -131,7 +144,7 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
         IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0)?.takeRetainedValue()
     }
 
-    func readSnapshot() -> RawIOKitSnapshot {
+    func readSnapshot(includeExtendedDetails: Bool = true) -> RawIOKitSnapshot {
         lock.lock()
         defer { lock.unlock() }
 
@@ -154,7 +167,8 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
 
         var snap = RawIOKitSnapshot()
         snap.isSampleValid = (legacyDict != nil)
-        if let flags = Self.cfDictInt(legacyDict, Self.kLegacyFlags) {
+        let legacyFlags = Self.cfDictInt(legacyDict, Self.kLegacyFlags)
+        if let flags = legacyFlags {
             // AppleSmartBattery LegacyBatteryInfo Flags: bit 0 (0x1) = AC installed, bit 1 (0x2) = Charging
             snap.externalConnected = (flags & 0x01) != 0
             snap.isCharging = (flags & 0x02) != 0
@@ -163,15 +177,34 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
             snap.isCharging = Self.cfBool(Self.readProp(svc, Self.kIsCharging)) ?? false
         }
 
-        // 2. BatteryData gives UISoc, StateOfCharge, CellVoltage, Voltage, CycleCount, DesignCapacity in ONE call!
-        let batteryDataCF = Self.readProp(svc, Self.kBatteryData)
-        let batteryDict: CFDictionary? = (batteryDataCF != nil && CFGetTypeID(batteryDataCF!) == CFDictionaryGetTypeID())
-            ? unsafeDowncast(batteryDataCF!, to: CFDictionary.self)
-            : nil
-
         // Capacities & electrical metrics directly from LegacyBatteryInfo
         let rawCurCap = Self.cfDictInt(legacyDict, Self.kLegacyCurrent)
         let rawMaxCap = Self.cfDictInt(legacyDict, Self.kLegacyCapacity)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+
+        // 2. BatteryData is a large (~100-key) IORegistry dict (~35-50 µs to deserialize).
+        //    During lightweight controlLoop ticks, skip BatteryData whenever LegacyBatteryInfo
+        //    (Current, Capacity, Flags) is unchanged and our cached UISoc/RawSoc is < 30s old.
+        let canReuseBatteryData = !includeExtendedDetails
+            && legacyDict != nil
+            && rawCurCap != nil && rawCurCap == lastLegacyCurrent
+            && rawMaxCap != nil && rawMaxCap == lastLegacyCapacity
+            && legacyFlags != nil && legacyFlags == lastLegacyFlags
+            && cachedUiSoc != nil && cachedRawSoc != nil
+            && cachedDesignCapacity != nil
+            && lastBatteryDataReadNs != 0
+            && (nowNs &- lastBatteryDataReadNs) < 30_000_000_000
+
+        let batteryDict: CFDictionary?
+        if canReuseBatteryData {
+            batteryDict = nil
+        } else {
+            let batteryDataCF = Self.readProp(svc, Self.kBatteryData)
+            batteryDict = (batteryDataCF != nil && CFGetTypeID(batteryDataCF!) == CFDictionaryGetTypeID())
+                ? unsafeDowncast(batteryDataCF!, to: CFDictionary.self)
+                : nil
+        }
+
         snap.currentCapacityMah = rawCurCap ?? 0
         snap.maxCapacityMah = rawMaxCap ?? 0
         snap.voltageMv = Self.cfDictInt(legacyDict, Self.kLegacyVoltage)
@@ -212,23 +245,40 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
             ?? 0
 
         // UI SoC & Raw SoC (never fabricate 0% from a missing Current capacity)
-        let directUiSoc = Self.cfDictInt(batteryDict, Self.kUISoc)
-        let fallbackSoc: Int? = {
-            guard let cur = rawCurCap, let maxC = rawMaxCap, maxC > 0, cur >= 0 else { return nil }
-            return Int((Double(cur) / Double(maxC) * 100.0).rounded())
-        }()
-        if let rawUi = directUiSoc ?? fallbackSoc {
+        if canReuseBatteryData, let cachedUi = cachedUiSoc, let cachedRaw = cachedRawSoc {
             snap.hasSocReading = true
             snap.isSampleValid = true
-            let uiSoc = max(0, min(100, rawUi))
-            let rawSoc = max(0, min(100, Self.cfDictInt(batteryDict, Self.kStateOfCharge) ?? uiSoc))
-            snap.uiSoc = uiSoc
-            snap.rawSoc = rawSoc
+            snap.uiSoc = cachedUi
+            snap.rawSoc = cachedRaw
         } else {
-            snap.hasSocReading = false
-            snap.isSampleValid = false
-            snap.uiSoc = 0
-            snap.rawSoc = 0
+            let directUiSoc = Self.cfDictInt(batteryDict, Self.kUISoc)
+            let fallbackSoc: Int? = {
+                guard let cur = rawCurCap, let maxC = rawMaxCap, maxC > 0, cur >= 0 else { return nil }
+                return Int((Double(cur) / Double(maxC) * 100.0).rounded())
+            }()
+            if let rawUi = directUiSoc ?? fallbackSoc {
+                snap.hasSocReading = true
+                snap.isSampleValid = true
+                let uiSoc = max(0, min(100, rawUi))
+                let rawSoc = max(0, min(100, Self.cfDictInt(batteryDict, Self.kStateOfCharge) ?? uiSoc))
+                snap.uiSoc = uiSoc
+                snap.rawSoc = rawSoc
+                if legacyDict != nil && batteryDict != nil {
+                    lastLegacyCurrent = rawCurCap
+                    lastLegacyCapacity = rawMaxCap
+                    lastLegacyFlags = legacyFlags
+                    cachedUiSoc = uiSoc
+                    cachedRawSoc = rawSoc
+                    cachedBatteryDataSysPower = Self.cfDictDouble(batteryDict, Self.kSystemPower)
+                    cachedBatteryDataAdpPower = Self.cfDictDouble(batteryDict, Self.kAdapterPower)
+                    lastBatteryDataReadNs = nowNs
+                }
+            } else {
+                snap.hasSocReading = false
+                snap.isSampleValid = false
+                snap.uiSoc = 0
+                snap.rawSoc = 0
+            }
         }
         let uiSoc = snap.uiSoc
 
@@ -239,8 +289,8 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
             snap.fullyCharged = false
         }
 
-        // Only query TimeRemaining when discharging on battery or actively charging
-        if !snap.externalConnected || snap.isCharging {
+        // Only query TimeRemaining when discharging on battery or actively charging (and needed for UI/status)
+        if includeExtendedDetails && (!snap.externalConnected || snap.isCharging) {
             if let t = Self.cfInt(Self.readProp(svc, Self.kTimeRemaining)), t >= 0, t < 65535 {
                 snap.timeRemainingMin = t
             }
@@ -249,47 +299,55 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
         // 3. Temperature (1 small integer property)
         snap.temperatureRaw = Self.cfInt(Self.readProp(svc, Self.kTemperature))
 
-        // Cell voltages from BatteryData.CellVoltage (matches SMC BC1V..BC3V without SMC bus latency)
-        if let bDict = batteryDict,
-           let cellsRaw = CFDictionaryGetValue(bDict, Unmanaged.passUnretained(Self.kCellVoltage).toOpaque()) {
-            let cfVal = Unmanaged<CFTypeRef>.fromOpaque(cellsRaw).takeUnretainedValue()
-            if CFGetTypeID(cfVal) == CFArrayGetTypeID() {
-                let cfArr = unsafeDowncast(cfVal, to: CFArray.self)
-                let count = CFArrayGetCount(cfArr)
-                if count > 0 {
-                    var cells: [Int] = []
-                    cells.reserveCapacity(count)
-                    for i in 0..<count {
-                        if let elemPtr = CFArrayGetValueAtIndex(cfArr, i) {
-                            let elem = Unmanaged<CFTypeRef>.fromOpaque(elemPtr).takeUnretainedValue()
-                            if let mv = Self.cfInt(elem), mv > 0 {
-                                cells.append(mv)
+        if includeExtendedDetails {
+            // Cell voltages from BatteryData.CellVoltage (matches SMC BC1V..BC3V without SMC bus latency)
+            if let bDict = batteryDict,
+               let cellsRaw = CFDictionaryGetValue(bDict, Unmanaged.passUnretained(Self.kCellVoltage).toOpaque()) {
+                let cfVal = Unmanaged<CFTypeRef>.fromOpaque(cellsRaw).takeUnretainedValue()
+                if CFGetTypeID(cfVal) == CFArrayGetTypeID() {
+                    let cfArr = unsafeDowncast(cfVal, to: CFArray.self)
+                    let count = CFArrayGetCount(cfArr)
+                    if count > 0 {
+                        var cells: [Int] = []
+                        cells.reserveCapacity(count)
+                        for i in 0..<count {
+                            if let elemPtr = CFArrayGetValueAtIndex(cfArr, i) {
+                                let elem = Unmanaged<CFTypeRef>.fromOpaque(elemPtr).takeUnretainedValue()
+                                if let mv = Self.cfInt(elem), mv > 0 {
+                                    cells.append(mv)
+                                }
                             }
                         }
+                        snap.ioregCells = cells
                     }
-                    snap.ioregCells = cells
                 }
+            }
+
+            // PowerTelemetryData (fallback / fast-mode power source)
+            let ptCF = Self.readProp(svc, Self.kPowerTelemetryData)
+            let ptDict: CFDictionary? = (ptCF != nil && CFGetTypeID(ptCF!) == CFDictionaryGetTypeID())
+                ? unsafeDowncast(ptCF!, to: CFDictionary.self)
+                : nil
+            if let sysLoad = Self.cfDictDouble(ptDict, Self.kSystemLoad) {
+                snap.systemLoadW = sysLoad / 1000.0
+            } else if let sysP = Self.cfDictDouble(batteryDict, Self.kSystemPower) {
+                snap.systemLoadW = sysP
+            }
+            if let sysIn = Self.cfDictDouble(ptDict, Self.kSystemPowerIn) {
+                snap.adapterPowerInW = sysIn / 1000.0
+            } else if let adpP = Self.cfDictDouble(batteryDict, Self.kAdapterPower) {
+                snap.adapterPowerInW = adpP
+            }
+        } else {
+            if let sysP = Self.cfDictDouble(batteryDict, Self.kSystemPower) ?? cachedBatteryDataSysPower {
+                snap.systemLoadW = sysP
+            }
+            if let adpP = Self.cfDictDouble(batteryDict, Self.kAdapterPower) ?? cachedBatteryDataAdpPower {
+                snap.adapterPowerInW = adpP
             }
         }
 
-        // PowerTelemetryData (fallback / fast-mode power source)
-        let ptCF = Self.readProp(svc, Self.kPowerTelemetryData)
-        let ptDict: CFDictionary? = (ptCF != nil && CFGetTypeID(ptCF!) == CFDictionaryGetTypeID())
-            ? unsafeDowncast(ptCF!, to: CFDictionary.self)
-            : nil
-        if let sysLoad = Self.cfDictDouble(ptDict, Self.kSystemLoad) {
-            snap.systemLoadW = sysLoad / 1000.0
-        } else if let sysP = Self.cfDictDouble(batteryDict, Self.kSystemPower) {
-            snap.systemLoadW = sysP
-        }
-        if let sysIn = Self.cfDictDouble(ptDict, Self.kSystemPowerIn) {
-            snap.adapterPowerInW = sysIn / 1000.0
-        } else if let adpP = Self.cfDictDouble(batteryDict, Self.kAdapterPower) {
-            snap.adapterPowerInW = adpP
-        }
-
         // AdapterDetails — only query when external power is connected (refresh on state transition or every 15s)
-        let nowNs = DispatchTime.now().uptimeNanoseconds
         if !snap.externalConnected {
             if lastExternalConnected != false {
                 cachedAdapterRatedWatts = 0
@@ -424,7 +482,14 @@ public struct BatteryReader: Sendable {
         ch0jCapability: CH0JCapability = .unknown,
         strategy: SMCReadStrategy = .full
     ) -> BatteryTelemetry {
-        let raw = SmartBatteryServiceCache.shared.readSnapshot()
+        let includeExtended: Bool
+        switch strategy {
+        case .controlLoop:
+            includeExtended = false
+        case .full, .fast, .powerOnly:
+            includeExtended = true
+        }
+        let raw = SmartBatteryServiceCache.shared.readSnapshot(includeExtendedDetails: includeExtended)
 
         let healthPercent: Double = raw.designCapacityMah > 0
             ? (Double(raw.maxCapacityMah) / Double(raw.designCapacityMah)) * 100.0
@@ -449,17 +514,20 @@ public struct BatteryReader: Sendable {
         switch strategy {
         case .full:
             if let smc {
-                // Skip SMC BC1V/BC2V/BC3V when AppleSmartBattery already supplied cell voltages.
+                // Skip SMC BC1V/BC2V/BC3V when AppleSmartBattery already supplied cell voltages,
+                // and skip PDTR when unplugged (adapter input is 0W).
                 let needSmcCells = raw.ioregCells.isEmpty
                 let snap = smc.readTelemetrySnapshot(
-                    includePower: true,
+                    includeSystemPower: true,
+                    includeAdapterPower: raw.externalConnected,
+                    includeBatteryPower: true,
                     includeThermistors: true,
                     includeCells: needSmcCells,
                     includeBCLM: true,
                     includeCH0J: ch0jCapability == .supported
                 )
                 smcSystemW = snap.systemW
-                smcAdapterW = snap.adapterW
+                smcAdapterW = raw.externalConnected ? snap.adapterW : 0.0
                 smcBatteryW = snap.batteryW
                 smcThermistors = snap.thermistors
                 freshSmcThermistors = !snap.thermistors.isEmpty
@@ -481,31 +549,41 @@ public struct BatteryReader: Sendable {
             smcThermistors = cachedThermistors
             if let smc {
                 let snap = smc.readTelemetrySnapshot(
-                    includePower: true,
+                    includeSystemPower: true,
+                    includeAdapterPower: raw.externalConnected,
+                    includeBatteryPower: true,
                     includeThermistors: false,
                     includeCells: false,
                     includeBCLM: false,
                     includeCH0J: false
                 )
                 smcSystemW = snap.systemW
-                smcAdapterW = snap.adapterW
+                smcAdapterW = raw.externalConnected ? snap.adapterW : 0.0
                 smcBatteryW = snap.batteryW
             }
 
-        case .controlLoop(let knownBclm, let knownCh0j, let cachedThermistors, let heatThresholdC, let verifyBclm):
+        case .controlLoop(let knownBclm, let knownCh0j, let cachedThermistors, let heatThresholdC, let heatPaused, let verifyBclm):
             smcBclm = knownBclm
             smcCh0j = knownCh0j
             smcThermistors = cachedThermistors
 
             if let smc {
-                // Uniform thermal policy: whenever heat protection is enabled, sample SMC thermistors
-                // consistently on every control cycle regardless of whether UI windows are open.
-                let needThermistors = (heatThresholdC != nil)
+                // Only query SMC thermistors (3 T2 bus reads, ~910 µs) when heat protection is active and
+                // IOKit temperature is missing, within 4°C of the threshold, already heat-paused, or on a
+                // periodic verification tick. Otherwise AppleSmartBattery.Temperature (~11 µs) tracks TB0T/TB2T.
+                let needThermistors: Bool = {
+                    guard let threshold = heatThresholdC else { return false }
+                    if heatPaused || verifyBclm { return true }
+                    guard let live = iokitTempC, live > 0 else { return true }
+                    return live >= (threshold - 4.0)
+                }()
                 let needBclm = verifyBclm || (knownBclm == nil)
                 let needCh0j = verifyBclm && (ch0jCapability == .supported)
                 if needThermistors || needBclm || needCh0j {
                     let snap = smc.readTelemetrySnapshot(
-                        includePower: false,
+                        includeSystemPower: false,
+                        includeAdapterPower: false,
+                        includeBatteryPower: false,
                         includeThermistors: needThermistors,
                         includeCells: false,
                         includeBCLM: needBclm,

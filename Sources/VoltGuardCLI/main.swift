@@ -194,6 +194,21 @@ private func sendOrFail(_ command: IPCCommand) -> IPCResponse {
 
 private func runStatus(args: [String]) -> Int32 {
     let jsonOutput = args.contains("--json")
+
+    // Zero-syscall mmap fast path when daemon already published a fresh (<1.5s) full-SMC snapshot.
+    if let (_, status) = SharedMemoryReader().readStatus(
+        maxAgeNs: 5_000_000_000,
+        requireFreshFullSMC: true,
+        fullSMCTTLNs: 1_500_000_000
+    ) {
+        if jsonOutput {
+            printJSON(status)
+        } else {
+            printDaemonStatus(status)
+        }
+        return 0
+    }
+
     let client = VoltGuardIPCClient()
 
     do {

@@ -1407,4 +1407,374 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertFalse(invalidDecision.targetCh0j)
         XCTAssertEqual(invalidDecision.mode, .sailing)
     }
+
+    func testSharedMemorySeqLockRoundTripAndConcurrentReads() throws {
+        let shmPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voltguard-test-\(UUID().uuidString).shm").path
+        defer { _ = unlink(shmPath) }
+
+        guard let writer = SharedMemoryWriter(path: shmPath) else {
+            XCTFail("Failed to create SharedMemoryWriter at \(shmPath)")
+            return
+        }
+        let reader = SharedMemoryReader(path: shmPath)
+        defer {
+            reader.close()
+            writer.close(unlinkFile: true)
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let fixedDate = Date(timeIntervalSince1970: 1_797_832_773)
+        let status = DaemonStatus(
+            daemonPid: getpid(),
+            uptimeSeconds: 123,
+            configRevision: 7,
+            telemetry: BatteryTelemetry(
+                timestamp: fixedDate,
+                uiSoc: 78,
+                rawSoc: 75,
+                batteryPowerWatts: -1.5,
+                systemPowerWatts: 22.4,
+                adapterPowerWatts: 25.0,
+                temperatureC: 34.5,
+                externalConnected: true,
+                smcBclm: 77
+            ),
+            config: VoltGuardConfig(enabled: true, chargeLimitUI: 80),
+            mode: .sailing,
+            targetBclm: 72,
+            sailingHolding: true,
+            heatPaused: false,
+            ch0jCapability: .restrictedByOS,
+            statusNote: "Sailing test"
+        )
+        let encoded = VoltGuardCodec.encodeStatus(status)
+        writer.publish(
+            status: status,
+            encodedStatusJSON: encoded,
+            startedAtUptimeNs: nowNs &- 123_000_000_000,
+            updatedAtUptimeNs: nowNs,
+            lastFullSMCUptimeNs: nowNs,
+            lastPowerUptimeNs: nowNs
+        )
+
+        // 1. Fast POD snapshot (~50 ns, zero JSON)
+        let fast = try XCTUnwrap(reader.readFastSnapshot())
+        XCTAssertEqual(fast.daemonPid, getpid())
+        XCTAssertEqual(fast.configRevision, 7)
+        XCTAssertEqual(fast.uiSoc, 78)
+        XCTAssertEqual(fast.rawSoc, 75)
+        XCTAssertEqual(fast.chargeLimitUI, 80)
+        XCTAssertEqual(fast.targetBclm, 72)
+        XCTAssertEqual(fast.smcBclm, 77)
+        XCTAssertEqual(fast.mode, .sailing)
+        XCTAssertEqual(fast.ch0jCapability, .restrictedByOS)
+        XCTAssertTrue(fast.sailingHolding)
+        XCTAssertFalse(fast.heatPaused)
+        XCTAssertEqual(fast.systemPowerWatts, 22.4, accuracy: 0.001)
+        XCTAssertEqual(fast.temperatureC, 34.5, accuracy: 0.001)
+
+        // 2. Full DaemonStatus decode from mmap JSON
+        let (_, decodedStatus) = try XCTUnwrap(reader.readStatus(maxAgeNs: 5_000_000_000, requireFreshFullSMC: true))
+        XCTAssertEqual(decodedStatus.configRevision, 7)
+        XCTAssertEqual(decodedStatus.telemetry.uiSoc, 78)
+        XCTAssertEqual(decodedStatus.mode, .sailing)
+        XCTAssertEqual(decodedStatus.statusNote, "Sailing test")
+
+        // 3. Concurrent writer + reader tear-free stress test
+        let writeGroup = DispatchGroup()
+        writeGroup.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { writeGroup.leave() }
+            for i in 1...500 {
+                var s = status
+                s.configRevision = UInt64(i)
+                s.telemetry.uiSoc = i % 101
+                s.targetBclm = (i % 80) + 10
+                let json = VoltGuardCodec.encodeStatus(s)
+                let t = DispatchTime.now().uptimeNanoseconds
+                writer.publish(
+                    status: s,
+                    encodedStatusJSON: json,
+                    startedAtUptimeNs: t,
+                    updatedAtUptimeNs: t,
+                    lastFullSMCUptimeNs: t,
+                    lastPowerUptimeNs: t
+                )
+            }
+        }
+        for _ in 0..<500 {
+            if let (snap, st) = reader.readStatus(maxAgeNs: 5_000_000_000) {
+                XCTAssertEqual(snap.configRevision, st.configRevision)
+                XCTAssertEqual(snap.uiSoc, st.telemetry.uiSoc)
+                XCTAssertEqual(snap.targetBclm, st.targetBclm)
+            }
+        }
+        writeGroup.wait()
+
+        // 4. Clean shutdown sets daemonPid = 0 & jsonLength = 0 and unlinks the old inode
+        writer.close(unlinkFile: true)
+        XCTAssertNil(reader.readFastSnapshot())
+        XCTAssertNil(reader.readStatus(maxAgeNs: 5_000_000_000))
+
+        // 5. Daemon restart onto a new inode must automatically remap in existing readers
+        guard let restartedWriter = SharedMemoryWriter(path: shmPath) else {
+            XCTFail("Failed to recreate SharedMemoryWriter at \(shmPath)")
+            return
+        }
+        defer { restartedWriter.close(unlinkFile: true) }
+        var restartedStatus = status
+        restartedStatus.configRevision = 999
+        let restartedNowNs = DispatchTime.now().uptimeNanoseconds
+        restartedWriter.publish(
+            status: restartedStatus,
+            encodedStatusJSON: VoltGuardCodec.encodeStatus(restartedStatus),
+            startedAtUptimeNs: restartedNowNs,
+            updatedAtUptimeNs: restartedNowNs,
+            lastFullSMCUptimeNs: restartedNowNs,
+            lastPowerUptimeNs: restartedNowNs
+        )
+        let (_, remappedStatus) = try XCTUnwrap(reader.readStatus(maxAgeNs: 5_000_000_000))
+        XCTAssertEqual(remappedStatus.configRevision, 999)
+    }
+
+    func testPowerCyclesSavedAccumulationAndFastJSONRoundTrip() throws {
+        let t0 = Date(timeIntervalSince1970: 1_797_832_000)
+        let cfg = VoltGuardConfig(
+            enabled: true,
+            chargeLimitUI: 80,
+            hardwareOffset: 3,
+            sailingModeEnabled: true,
+            sailingDifference: 5
+        )
+
+        // Initial sample at 80% on wall power establishes baseline
+        var tel = BatteryTelemetry(
+            uiSoc: 80,
+            rawSoc: 77,
+            currentCapacityMah: 6000,
+            maxCapacityMah: 7500,
+            designCapacityMah: 8790,
+            temperatureC: 32.0,
+            externalConnected: true,
+            isCharging: false
+        )
+        let d0 = controller.evaluate(
+            telemetry: tel,
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .restrictedByOS,
+            now: t0
+        )
+        XCTAssertEqual(d0.updatedState.savingsTrackingSince, t0)
+        XCTAssertEqual(d0.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
+
+        // Hold 10 hours on wall power at 80% in sailing hold -> accumulates ~0.20 cycles saved (0.018 + 0.002)/hr
+        let t1 = t0.addingTimeInterval(10 * 3600)
+        let d1 = controller.evaluate(
+            telemetry: tel,
+            config: cfg,
+            state: d0.updatedState,
+            ch0jCapability: .restrictedByOS,
+            now: t1
+        )
+        XCTAssertEqual(d1.updatedState.protectedHoursOnAC, 10.0, accuracy: 0.001)
+        XCTAssertEqual(d1.updatedState.estimatedCyclesSaved, 0.20, accuracy: 0.005)
+
+        // Partial charge +879 mAh (0.10 equivalent cycle) under 80% limit -> adds 0.10 * 0.55 = 0.055 cycles saved
+        tel.uiSoc = 70
+        tel.currentCapacityMah = 5121
+        tel.isCharging = true
+        let t2 = t1.addingTimeInterval(60)
+        let d2 = controller.evaluate(
+            telemetry: tel,
+            config: cfg,
+            state: d1.updatedState,
+            ch0jCapability: .restrictedByOS,
+            now: t2
+        )
+        let beforeCharge = d2.updatedState.estimatedCyclesSaved
+        tel.uiSoc = 80
+        tel.currentCapacityMah = 6000
+        let t3 = t2.addingTimeInterval(1800) // 0.5 hr charging on AC
+        let d3 = controller.evaluate(
+            telemetry: tel,
+            config: cfg,
+            state: d2.updatedState,
+            ch0jCapability: .restrictedByOS,
+            now: t3
+        )
+        XCTAssertGreaterThan(d3.updatedState.estimatedCyclesSaved - beforeCharge, 0.055)
+
+        // Disabled VoltGuard must not accumulate additional savings
+        let disabledCfg = VoltGuardConfig(enabled: false, chargeLimitUI: 80)
+        let dDisabled = controller.evaluate(
+            telemetry: tel,
+            config: disabledCfg,
+            state: d3.updatedState,
+            ch0jCapability: .restrictedByOS,
+            now: t3.addingTimeInterval(3600)
+        )
+        XCTAssertEqual(dDisabled.updatedState.estimatedCyclesSaved, d3.updatedState.estimatedCyclesSaved, accuracy: 0.0001)
+        XCTAssertEqual(dDisabled.updatedState.protectedHoursOnAC, d3.updatedState.protectedHoursOnAC, accuracy: 0.0001)
+
+        // FastJSON <-> Foundation round-trip for new DaemonStatus fields
+        let status = DaemonStatus(
+            telemetry: tel,
+            config: cfg,
+            estimatedCyclesSaved: 12.345,
+            protectedHoursOnAC: 456.5,
+            savingsTrackingSince: t0
+        )
+        let resp = IPCResponse(ok: true, status: status)
+        let fastEncoded = VoltGuardCodec.encodeResponse(resp)
+        let fDec = JSONDecoder(); fDec.dateDecodingStrategy = .iso8601
+        let decodedFoundation = try fDec.decode(IPCResponse.self, from: fastEncoded)
+        XCTAssertEqual(decodedFoundation.status?.estimatedCyclesSaved ?? -1, 12.345, accuracy: 0.0001)
+        XCTAssertEqual(decodedFoundation.status?.protectedHoursOnAC ?? -1, 456.5, accuracy: 0.0001)
+        XCTAssertEqual(decodedFoundation.status?.savingsTrackingSince, t0)
+
+        let decodedFast = try VoltGuardCodec.decodeResponse(from: fastEncoded)
+        XCTAssertEqual(decodedFast.status?.estimatedCyclesSaved ?? -1, 12.345, accuracy: 0.0001)
+        XCTAssertEqual(decodedFast.status?.protectedHoursOnAC ?? -1, 456.5, accuracy: 0.0001)
+        XCTAssertEqual(decodedFast.status?.savingsTrackingSince, t0)
+    }
+
+    func testSharedMemoryWriterRejectsSymlinkAndGroupWritableFile() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voltguard-shm-sec-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Symlink to victim file must be rejected without modifying victim
+        let victimURL = dir.appendingPathComponent("victim.txt")
+        let sentinel = Data("keep-me-intact".utf8)
+        try sentinel.write(to: victimURL)
+        let symlinkURL = dir.appendingPathComponent("evil.shm")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: victimURL)
+        XCTAssertNil(SharedMemoryWriter(path: symlinkURL.path))
+        XCTAssertEqual(try Data(contentsOf: victimURL), sentinel)
+
+        // 2. Group-writable pre-existing file must be rejected without truncating
+        let writableURL = dir.appendingPathComponent("writable.shm")
+        try sentinel.write(to: writableURL)
+        XCTAssertEqual(chmod(writableURL.path, 0o664), 0)
+        XCTAssertNil(SharedMemoryWriter(path: writableURL.path))
+        XCTAssertEqual(try Data(contentsOf: writableURL), sentinel)
+    }
+
+    func testScheduleCatchUpHandlesDSTSpringForwardAndFallBack() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+
+        // 1. Spring-forward: 2026-03-08 02:30 never exists in America/New_York (clocks jump 02:00 -> 03:00).
+        let springSched = ChargeSchedule(
+            name: "Spring Nonexistent",
+            enabled: true,
+            weekdays: [1], // Sunday
+            hour: 2,
+            minute: 30,
+            action: .setLimit,
+            limitValue: 65
+        )
+        let springCfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, schedules: [springSched])
+        let tel = BatteryTelemetry(uiSoc: 70, rawSoc: 67, externalConnected: true)
+        let beforeSpring = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 1, minute: 55)))
+        let afterSpring = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 3, minute: 35)))
+
+        let s0 = controller.evaluate(
+            telemetry: tel, config: springCfg, state: ControllerRuntimeState(),
+            ch0jCapability: .restrictedByOS, now: beforeSpring, calendar: cal
+        )
+        let s1 = controller.evaluate(
+            telemetry: tel, config: s0.updatedConfig, state: s0.updatedState,
+            ch0jCapability: .restrictedByOS, now: afterSpring, calendar: cal
+        )
+        XCTAssertEqual(s1.updatedConfig.chargeLimitUI, 80, "Nonexistent spring-forward local time must not fire")
+
+        // 2. Fall-back: 2026-11-01 01:30 occurs twice (05:30Z EDT and 06:30Z EST).
+        //    Start sleep at 05:45Z (01:45 EDT) and wake at 07:15Z (02:15 EST) so ONLY the second 01:30 falls in-window.
+        let fallSched = ChargeSchedule(
+            name: "Fall Repeated",
+            enabled: true,
+            weekdays: [1], // Sunday
+            hour: 1,
+            minute: 30,
+            action: .setLimit,
+            limitValue: 60
+        )
+        let fallCfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, schedules: [fallSched])
+        // 2026-11-01 05:45:00 UTC = 01:45 EDT (after first 01:30 EDT, before second 01:30 EST at 06:30 UTC)
+        let utcFmt = ISO8601DateFormatter()
+        let sleepDuringFallBack = try XCTUnwrap(utcFmt.date(from: "2026-11-01T05:45:00Z"))
+        let wakeAfterFallBack = try XCTUnwrap(utcFmt.date(from: "2026-11-01T07:15:00Z"))
+
+        let f0 = controller.evaluate(
+            telemetry: tel, config: fallCfg, state: ControllerRuntimeState(),
+            ch0jCapability: .restrictedByOS, now: sleepDuringFallBack, calendar: cal
+        )
+        XCTAssertEqual(f0.updatedConfig.chargeLimitUI, 80)
+        let f1 = controller.evaluate(
+            telemetry: tel, config: f0.updatedConfig, state: f0.updatedState,
+            ch0jCapability: .restrictedByOS, now: wakeAfterFallBack, calendar: cal
+        )
+        XCTAssertEqual(f1.updatedConfig.chargeLimitUI, 60, "Second fall-back occurrence inside catch-up window must fire")
+
+        // 3. Fall-back same-local-minute boundary: prior eval at 01:15 EDT (05:15Z) and wake at
+        //    01:15 EST (06:15Z) share the same local minute key ("2026-11-01-01-15") but are 60 min apart,
+        //    so a missed schedule at 01:30 EDT (05:30Z) must still be caught up.
+        let first0115EDT = try XCTUnwrap(utcFmt.date(from: "2026-11-01T05:15:00Z"))
+        let second0115EST = try XCTUnwrap(utcFmt.date(from: "2026-11-01T06:15:00Z"))
+        let g0 = controller.evaluate(
+            telemetry: tel, config: fallCfg, state: ControllerRuntimeState(),
+            ch0jCapability: .restrictedByOS, now: first0115EDT, calendar: cal
+        )
+        XCTAssertEqual(g0.updatedConfig.chargeLimitUI, 80)
+        let g1 = controller.evaluate(
+            telemetry: tel, config: g0.updatedConfig, state: g0.updatedState,
+            ch0jCapability: .restrictedByOS, now: second0115EST, calendar: cal
+        )
+        XCTAssertEqual(g1.updatedConfig.chargeLimitUI, 60, "Same-local-minute DST wake must still catch up missed 01:30 EDT schedule")
+    }
+
+    func testSavingsDoesNotCreditPriorUnprotectedBatteryDisabledOrRestartIntervals() throws {
+        let t0 = Date(timeIntervalSince1970: 1_797_832_000)
+        let cfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, hardwareOffset: 3)
+
+        // 1. Overnight on battery (10h), then plug into AC -> must credit 0 hours/cycles for the battery interval
+        let onBattery = BatteryTelemetry(
+            uiSoc: 70, rawSoc: 67, currentCapacityMah: 5250, maxCapacityMah: 7500,
+            designCapacityMah: 8790, temperatureC: 30.0, externalConnected: false, isCharging: false
+        )
+        let onAC = BatteryTelemetry(
+            uiSoc: 70, rawSoc: 67, currentCapacityMah: 5250, maxCapacityMah: 7500,
+            designCapacityMah: 8790, temperatureC: 30.0, externalConnected: true, isCharging: false
+        )
+        let b0 = controller.evaluate(telemetry: onBattery, config: cfg, state: ControllerRuntimeState(), ch0jCapability: .restrictedByOS, now: t0)
+        let b1 = controller.evaluate(telemetry: onAC, config: cfg, state: b0.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(10 * 3600))
+        XCTAssertEqual(b1.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(b1.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
+
+        // 2. Disabled for 5h on AC, then re-enabled -> must credit 0
+        let disabledCfg = VoltGuardConfig(enabled: false, chargeLimitUI: 80, hardwareOffset: 3)
+        let e0 = controller.evaluate(telemetry: onAC, config: disabledCfg, state: ControllerRuntimeState(), ch0jCapability: .restrictedByOS, now: t0)
+        let e1 = controller.evaluate(telemetry: onAC, config: cfg, state: e0.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(5 * 3600))
+        XCTAssertEqual(e1.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(e1.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
+
+        // 3. Invalid telemetry resets baseline so downtime/glitch interval is not credited
+        let inv = BatteryTelemetry(isSampleValid: false, hasSocReading: false, uiSoc: 0, externalConnected: false)
+        let p0 = controller.evaluate(telemetry: onAC, config: cfg, state: ControllerRuntimeState(), ch0jCapability: .restrictedByOS, now: t0)
+        let pInv = controller.evaluate(telemetry: inv, config: cfg, state: p0.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(60))
+        XCTAssertNil(pInv.updatedState.lastSavingsSampleAt)
+        let pAfter = controller.evaluate(telemetry: onAC, config: cfg, state: pInv.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(4 * 3600))
+        XCTAssertEqual(pAfter.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
+
+        // 4. Persisted/decoded ControllerRuntimeState (daemon restart) drops transient sampling baseline
+        let encoded = try JSONEncoder().encode(p0.updatedState)
+        let restored = try JSONDecoder().decode(ControllerRuntimeState.self, from: encoded)
+        XCTAssertNil(restored.lastSavingsSampleAt)
+        let afterRestart = controller.evaluate(telemetry: onAC, config: cfg, state: restored, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(6 * 3600))
+        XCTAssertEqual(afterRestart.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
+    }
 }

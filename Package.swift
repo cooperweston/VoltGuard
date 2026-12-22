@@ -14,7 +14,12 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CVoltGuardAtomics",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "VoltGuardCore",
+            dependencies: ["CVoltGuardAtomics"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),

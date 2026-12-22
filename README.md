@@ -69,7 +69,7 @@ Local uninstaller equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
 
 ### Native macOS Menu Bar & Settings App
 - **Template Vector Menu Bar Icon:** Dynamically renders your battery charge level, charge-limit notch, and operating-mode badge cleanly in Light Mode, Dark Mode, and Increase Contrast — with optional monospaced percentage and live wattage (`Auto`, `Battery power`, `Adapter input`, or `System load`).
-- **Control Center–Style Popover (Left-Click):** Compact vibrancy panel with live Adapter / System / Battery power flow, Charge Limit slider & presets, Pause / Top Up / Discharge quick actions, progressive disclosure controls for Charge Window and Heat Protection, and contextual calibration/thermal banners.
+- **Control Center–Style Popover (Left-Click):** Compact Liquid Glass (`NSGlassEffectView` on macOS 26+) / vibrancy popover with live Adapter / System / Battery power flow, Charge Limit slider & presets, Pause / Top Up / Discharge quick actions, progressive disclosure controls for Charge Window and Heat Protection, and contextual calibration/thermal banners.
 - **Inline SMC Diagnostics (`Option` + Left-Click):** Reveals live hardware telemetry (`BCLM` target vs. SMC readback, `CH0J` capability, thermistors, cell delta, daemon uptime/PID) directly inside the popover.
 - **Quick Context Menu (Right-Click / `Ctrl`-Click):** Instant charge-limit presets, Pause/Resume, Top Up, Battery Details, Schedules, Settings, and Quit.
 - **Dedicated Settings & Battery Details Window (`⌘,`):** Multi-pane native macOS settings window (`General`, `Charging`, `Schedules`, `Battery Details`, `Maintenance`, `Advanced`) with `SMAppService` Launch at Login and macOS User Notifications for calibration prompts, discharge completion, thermal protection, and Top Up completion.
@@ -85,7 +85,7 @@ Local uninstaller equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
 | **6-Step Calibration Mode** | Guided `100% → Hold → 15% → Hold → 100% → Hold → Restore` workflow with configurable hold duration (`15`, `30`, or `60` min), pauseable hold timers across disconnects, unplug/reconnect alerts, and an `8%` emergency low-battery safety abort. |
 | **Forced / Guided Discharge** | Probes `CH0J` (AC adapter cutoff) as `root` on startup. Uses hardware discharge if permitted by macOS, or guides you to unplug with completion notifications if `AppleSMC.kext` restricts `CH0J`. |
 | **Weekly Schedules** | Weekday/time automation for **Set Charge Limit**, **Top Up to 100%**, **Start Calibration**, and **Enable/Disable Charge Window**, with per-schedule occurrence deduplication and safe wake catch-up (calibration is never retroactively started after sleep). |
-| **Live Hardware Telemetry** | Real-time Adapter / System / Battery wattage (`PDTR`, `PSTR`, `B0AP`), 3-cell voltages & pack imbalance delta (`BC1V`–`BC3V`), battery thermistors, health (`MaxCapacity / DesignCapacity`), and cycle count — with local IOKit read-only fallback if the daemon is stopped. |
+| **Live Hardware Telemetry & Lifetime Stats** | Real-time Adapter / System / Battery wattage (`PDTR`, `PSTR`, `B0AP`), 3-cell voltages & pack imbalance delta (`BC1V`–`BC3V`), battery thermistors, health (`MaxCapacity / DesignCapacity`), cycle count, and cumulative estimated battery cycles saved / protected AC hours — with local IOKit read-only fallback if the daemon is stopped. |
 
 ---
 
@@ -97,14 +97,14 @@ Local uninstaller equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
 │    SwiftUI)                 │      │   /usr/local/bin/voltguard   │
 │  /Applications/VoltGuard.app│      └──────────────┬───────────────┘
 └──────────────┬──────────────┘                     │
-               │   Persistent Unix Socket + FastJSON│
-               │   (kqueue non-blocking, getpeereid)│
+               │   mmap SeqLock (/var/run/voltguard.shm) + Darwin notify
+               │   + Persistent Unix Socket + FastJSON (kqueue, getpeereid)
                └──────────▶ /var/run/voltguard.sock ◀┘
                                        │
                         ┌──────────────▼──────────────┐
                         │      voltguardd (root)      │
-                        │  LaunchDaemon (3s control   │
-                        │  loop + IOPS plug events +  │
+                        │  LaunchDaemon (adaptive     │
+                        │  timer + IOPS plug events + │
                         │  PowerWatcher sleep/wake)   │
                         └──────────────┬──────────────┘
                                        │
@@ -160,6 +160,7 @@ voltguard help                                        # Print command usage
 | LaunchDaemon | `/Library/LaunchDaemons/com.voltguard.daemon.plist` | Boot-time daemon lifecycle (`RunAtLoad`, `KeepAlive`) |
 | LaunchAgent | `~/Library/LaunchAgents/com.voltguard.app.plist` | Login launch on fresh installs (migrates cleanly to `SMAppService` when toggled in Settings) |
 | IPC socket | `/var/run/voltguard.sock` | Keep-alive Unix domain socket |
+| Shared memory snapshot | `/var/run/voltguard.shm` | Lock-free `mmap` SeqLock telemetry page |
 | Configuration | `/Library/Application Support/VoltGuard/config.json` | Persisted user settings & schedules (corrupt files are backed up automatically) |
 | Runtime state | `/Library/Application Support/VoltGuard/runtime-state.json` | Persisted sailing/heat latches, calibration outcome, and schedule deduplication state |
 | Daemon log | `/var/log/voltguardd.log` | Daemon stdout/stderr logs |

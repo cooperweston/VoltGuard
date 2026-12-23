@@ -267,7 +267,7 @@ struct MaintenanceSettingsView: View {
                 Text("Discharge to Target")
             } footer: {
                 if model.ch0jCapability == .restrictedByOS {
-                    Text("macOS restricts hardware AC cutoff (CH0J) on this Mac. After starting, unplug your power adapter and VoltGuard will notify you when the target is reached.")
+                    Text("macOS restricts hardware AC cutoff (\(model.adapterCutoffKey?.rawValue ?? "AC cutoff")) on this Mac. After starting, unplug your power adapter and VoltGuard will notify you when the target is reached.")
                 } else if model.ch0jCapability == .notPresent {
                     Text("Automatic AC cutoff is not available on this Mac. Unplug your power adapter after starting to discharge to your target.")
                 } else {
@@ -364,44 +364,72 @@ struct AdvancedSettingsView: View {
         let previewBclm = cfg.effectiveHardwareLimitForTarget
 
         Form {
-            Section {
-                LabeledContent("Hardware offset") {
-                    Stepper(
-                        "\(cfg.hardwareOffset)%",
-                        value: Binding(
-                            get: { configModel.config.hardwareOffset },
-                            set: { viewModel.setHardwareOffset($0) }
-                        ),
-                        in: VoltGuardConfig.Limits.hardwareOffsetRange
-                    )
-                    .monospacedDigit()
-                    .disabled(!configModel.isConnected)
-                    .accessibilityLabel("Intel T2 hardware offset")
-                    .accessibilityValue("\(cfg.hardwareOffset) percent")
-                }
-
-                LabeledContent("Target SMC BCLM") {
-                    Text("\(previewBclm)")
-                        .font(.body.monospaced())
+            if s.chargeControlBackend.usesHardwareOffset {
+                Section {
+                    LabeledContent("Hardware offset") {
+                        Stepper(
+                            "\(cfg.hardwareOffset)%",
+                            value: Binding(
+                                get: { configModel.config.hardwareOffset },
+                                set: { viewModel.setHardwareOffset($0) }
+                            ),
+                            in: VoltGuardConfig.Limits.hardwareOffsetRange
+                        )
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .disabled(!configModel.isConnected)
+                        .accessibilityLabel("Intel T2 hardware offset")
+                        .accessibilityValue("\(cfg.hardwareOffset) percent")
+                    }
+
+                    LabeledContent("Target SMC BCLM") {
+                        Text("\(previewBclm)")
+                            .font(.body.monospaced())
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Intel T2 SMC Calibration Offset")
+                } footer: {
+                    Text("Intel T2 Macs display UI battery percentage about 3% higher than the raw SMC threshold. With an offset of \(cfg.hardwareOffset)%, a \(cfg.chargeLimitUI)% target writes SMC BCLM \(previewBclm).")
                 }
-            } header: {
-                Text("Intel T2 SMC Calibration Offset")
-            } footer: {
-                Text("Intel T2 Macs display UI battery percentage about 3% higher than the raw SMC threshold. With an offset of \(cfg.hardwareOffset)%, a \(cfg.chargeLimitUI)% target writes SMC BCLM \(previewBclm).")
             }
 
             Section {
-                LabeledContent("SMC BCLM (live / target)") {
-                    let live = t.smcBclm.map(String.init) ?? "Unavailable"
-                    let target = s.targetBclm.map(String.init) ?? "--"
-                    Text("\(live) / \(target)")
-                        .font(.body.monospaced())
-                        .monospacedDigit()
+                LabeledContent("Control backend") {
+                    Text(s.chargeControlBackend.displayName)
+                        .foregroundStyle(.secondary)
                 }
 
-                LabeledContent("CH0J AC cutoff") {
+                if s.chargeControlBackend.isIntelBCLM {
+                    LabeledContent("SMC BCLM (live / target)") {
+                        let live = t.smcBclm.map(String.init) ?? "Unavailable"
+                        let target = s.targetBclm.map(String.init) ?? "--"
+                        Text("\(live) / \(target)")
+                            .font(.body.monospaced())
+                            .monospacedDigit()
+                    }
+                } else if s.chargeControlBackend == .appleSiliconFirmware {
+                    LabeledContent("Firmware window (lower / upper)") {
+                        let lo = t.smcFirmwareLower.map { "\($0)%" } ?? "n/a"
+                        let hi = t.smcFirmwareUpper.map { "\($0)%" } ?? "n/a"
+                        Text("\(lo) / \(hi)")
+                            .font(.body.monospaced())
+                            .monospacedDigit()
+                    }
+                } else if s.chargeControlBackend.usesSoftwareChargingSwitch {
+                    LabeledContent("\(s.chargeControlBackend.shortBadgeLabel) charging switch") {
+                        let label = t.smcChargingInhibited.map { $0 ? "Inhibited (Hold)" : "Allowed (Charge)" } ?? "Unknown"
+                        Text(label)
+                            .font(.body.monospaced())
+                    }
+                } else if s.chargeControlBackend == .appleSiliconPowerUI {
+                    LabeledContent("Supported native limits") {
+                        Text(s.supportedNativeLimits.isEmpty ? "Unknown" : s.supportedNativeLimits.map { "\($0)%" }.joined(separator: ", "))
+                            .font(.body.monospaced())
+                    }
+                }
+
+                LabeledContent("\(s.adapterCutoffKey?.rawValue ?? "AC cutoff")") {
                     let raw = t.smcCh0j.map(String.init) ?? "n/a"
                     Text("\(s.ch0jCapability.displayLabel) (raw \(raw))")
                         .foregroundStyle(s.ch0jCapability.tintColor)
@@ -451,7 +479,11 @@ struct AdvancedSettingsView: View {
             } header: {
                 Text("Reset")
             } footer: {
-                Text("Writes BCLM = 100 and CH0J = 0, cancels active Top Up, Pause, Discharge, or Calibration, and turns off VoltGuard while keeping your saved \(cfg.chargeLimitUI)% limit preference.")
+                if s.chargeControlBackend.isIntelBCLM {
+                    Text("Writes BCLM = 100 and CH0J = 0, cancels active Top Up, Pause, Discharge, or Calibration, and turns off VoltGuard while keeping your saved \(cfg.chargeLimitUI)% limit preference.")
+                } else {
+                    Text("Restores Apple default charging on \(s.chargeControlBackend.displayName), clears any adapter cutoff, cancels active Top Up, Pause, Discharge, or Calibration, and turns off VoltGuard while keeping your saved \(cfg.chargeLimitUI)% limit preference.")
+                }
             }
 
             Section {
@@ -505,7 +537,11 @@ struct AdvancedSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This writes BCLM = 100 and CH0J = 0, cancels any active pause, Top Up, discharge, or calibration, and turns VoltGuard off. Your saved charge limit preference (\(cfg.chargeLimitUI)%) is preserved if you turn VoltGuard back on later.")
+            if s.chargeControlBackend.isIntelBCLM {
+                Text("This writes BCLM = 100 and CH0J = 0, cancels any active pause, Top Up, discharge, or calibration, and turns VoltGuard off. Your saved charge limit preference (\(cfg.chargeLimitUI)%) is preserved if you turn VoltGuard back on later.")
+            } else {
+                Text("This restores Apple default charging, clears any active pause, Top Up, discharge, or calibration, and turns VoltGuard off. Your saved charge limit preference (\(cfg.chargeLimitUI)%) is preserved if you turn VoltGuard back on later.")
+            }
         }
     }
 }

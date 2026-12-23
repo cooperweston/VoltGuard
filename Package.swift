@@ -18,8 +18,15 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "CPowerUIBridge",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+            ]
+        ),
+        .target(
             name: "VoltGuardCore",
-            dependencies: ["CVoltGuardAtomics"],
+            dependencies: ["CVoltGuardAtomics", "CPowerUIBridge"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),

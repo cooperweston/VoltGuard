@@ -112,14 +112,50 @@ public struct SMCTelemetrySnapshot: Sendable {
     }
 }
 
+public struct SMCFirmwareLimitState: Sendable, Equatable {
+    public var active: Bool
+    public var lower: UInt8
+    public var upper: UInt8
+
+    public init(active: Bool, lower: UInt8, upper: UInt8) {
+        self.active = active
+        self.lower = lower
+        self.upper = upper
+    }
+}
+
+public enum SMCKeyProbeStatus: Sendable, Equatable {
+    case usable(dataSize: Int, dataType: String, rawBytes: [UInt8])
+    case zeroSizePlaceholder(dataType: String)
+    case restrictedByOS
+    case notPresent
+    case error(String)
+}
+
 public protocol SMCControlling: AnyObject, Sendable {
     func readBCLM() throws -> UInt8
     func writeBCLM(_ value: UInt8) throws
     func probeCH0J() -> CH0JCapability
     func readCH0J() throws -> UInt8
     func writeCH0J(_ enabled: Bool) throws
+    func detectChargeControlBackend(powerUI: (any PowerUIControlling)?) -> (backend: ChargeControlBackend, supportedNativeLimits: [Int])
+    func probeAdapterCutoff(backend: ChargeControlBackend) -> (capability: CH0JCapability, key: AdapterCutoffKey?)
+    func readAdapterCutoff(key: AdapterCutoffKey) throws -> Bool
+    func writeAdapterCutoff(_ inhibited: Bool, key: AdapterCutoffKey) throws
+    func readChargingInhibited(backend: ChargeControlBackend) throws -> Bool
+    func writeChargingInhibited(_ inhibited: Bool, backend: ChargeControlBackend) throws
+    func readFirmwareChargeLimit() throws -> SMCFirmwareLimitState
+    func writeFirmwareChargeLimit(active: Bool, lower: UInt8, upper: UInt8) throws
     @discardableResult
     func resetToAppleDefaults(ch0jCapability: CH0JCapability) -> SMCClient.HardwareResetResult
+    @discardableResult
+    func resetHardwareToAppleDefaults(
+        backend: ChargeControlBackend,
+        adapterKey: AdapterCutoffKey?,
+        ch0jCapability: CH0JCapability,
+        powerUI: (any PowerUIControlling)?
+    ) -> SMCClient.HardwareResetResult
+    func probeAllDiagnosticKeys() -> [(key: String, status: SMCKeyProbeStatus)]
     func readThermistors() -> [String: Double]
     func readPowerMetrics() -> (systemW: Double?, adapterW: Double?, batteryW: Double?)
     func readCellVoltages() -> [Int]
@@ -142,6 +178,69 @@ public protocol SMCControlling: AnyObject, Sendable {
 }
 
 public extension SMCControlling {
+    func detectChargeControlBackend(powerUI: (any PowerUIControlling)?) -> (backend: ChargeControlBackend, supportedNativeLimits: [Int]) {
+        if (try? readBCLM()) != nil {
+            return (.intelBCLM, [])
+        }
+        if let pui = powerUI?.probe(), pui.supported, !pui.availableLimits.isEmpty {
+            return (.appleSiliconPowerUI, pui.availableLimits)
+        }
+        return (.unsupported, [])
+    }
+
+    func probeAdapterCutoff(backend: ChargeControlBackend) -> (capability: CH0JCapability, key: AdapterCutoffKey?) {
+        if backend == .intelBCLM {
+            let cap = probeCH0J()
+            return (cap, cap == .notPresent ? nil : .ch0j)
+        }
+        return (.notPresent, nil)
+    }
+
+    func readAdapterCutoff(key: AdapterCutoffKey) throws -> Bool {
+        if key == .ch0j {
+            return try readCH0J() != 0
+        }
+        throw SMCError.keyNotFound(key.rawValue)
+    }
+
+    func writeAdapterCutoff(_ inhibited: Bool, key: AdapterCutoffKey) throws {
+        if key == .ch0j {
+            try writeCH0J(inhibited)
+            return
+        }
+        throw SMCError.keyNotFound(key.rawValue)
+    }
+
+    func readChargingInhibited(backend: ChargeControlBackend) throws -> Bool {
+        throw SMCError.keyNotFound(backend.shortBadgeLabel)
+    }
+
+    func writeChargingInhibited(_ inhibited: Bool, backend: ChargeControlBackend) throws {
+        throw SMCError.keyNotFound(backend.shortBadgeLabel)
+    }
+
+    func readFirmwareChargeLimit() throws -> SMCFirmwareLimitState {
+        throw SMCError.keyNotFound("bfF0")
+    }
+
+    func writeFirmwareChargeLimit(active: Bool, lower: UInt8, upper: UInt8) throws {
+        throw SMCError.keyNotFound("bfF0")
+    }
+
+    @discardableResult
+    func resetHardwareToAppleDefaults(
+        backend: ChargeControlBackend,
+        adapterKey: AdapterCutoffKey?,
+        ch0jCapability: CH0JCapability,
+        powerUI: (any PowerUIControlling)?
+    ) -> SMCClient.HardwareResetResult {
+        resetToAppleDefaults(ch0jCapability: ch0jCapability)
+    }
+
+    func probeAllDiagnosticKeys() -> [(key: String, status: SMCKeyProbeStatus)] {
+        []
+    }
+
     func readTelemetrySnapshot(
         includeSystemPower: Bool,
         includeAdapterPower: Bool,
@@ -170,15 +269,31 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
     private static let kSMCNotWritableResult: UInt8 = 0x85
 
     private enum FourCC {
-        // Battery & telemetry keys
+        // Battery & telemetry keys (Intel + Apple Silicon)
         static let bclm: UInt32 = 0x4243_4C4D // "BCLM"
+        static let bfF0: UInt32 = 0x6266_4630 // "bfF0"
+        static let bfD0: UInt32 = 0x6266_4430 // "bfD0"
+        static let bfE0: UInt32 = 0x6266_4530 // "bfE0"
+        static let ch0b: UInt32 = 0x4348_3042 // "CH0B"
+        static let ch0c: UInt32 = 0x4348_3043 // "CH0C"
+        static let chte: UInt32 = 0x4348_5445 // "CHTE"
+        static let ch0i: UInt32 = 0x4348_3049 // "CH0I"
         static let ch0j: UInt32 = 0x4348_304A // "CH0J"
+        static let chie: UInt32 = 0x4348_4945 // "CHIE"
+        static let aclc: UInt32 = 0x4143_4C43 // "ACLC"
+        static let ac_w: UInt32 = 0x4143_2D57 // "AC-W"
+        static let buic: UInt32 = 0x4255_4943 // "BUIC"
         static let tb0t: UInt32 = 0x5442_3054 // "TB0T"
         static let tb1t: UInt32 = 0x5442_3154 // "TB1T"
         static let tb2t: UInt32 = 0x5442_3254 // "TB2T"
         static let pstr: UInt32 = 0x5053_5452 // "PSTR"
         static let pdtr: UInt32 = 0x5044_5452 // "PDTR"
+        static let ppbr: UInt32 = 0x5050_4252 // "PPBR"
         static let b0ap: UInt32 = 0x4230_4150 // "B0AP"
+        static let b0ac: UInt32 = 0x4230_4143 // "B0AC"
+        static let b0av: UInt32 = 0x4230_4156 // "B0AV"
+        static let id0r: UInt32 = 0x4944_3052 // "ID0R"
+        static let vd0r: UInt32 = 0x5644_3052 // "VD0R"
         static let bc1v: UInt32 = 0x4243_3156 // "BC1V"
         static let bc2v: UInt32 = 0x4243_3256 // "BC2V"
         static let bc3v: UInt32 = 0x4243_3356 // "BC3V"
@@ -190,6 +305,8 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         static let ui32: UInt32 = 0x7569_3332 // "ui32"
         static let sp78: UInt32 = 0x7370_3738 // "sp78"
         static let flt:  UInt32 = 0x666C_7420 // "flt "
+        static let hex_: UInt32 = 0x6865_785F // "hex_"
+        static let flag: UInt32 = 0x666C_6167 // "flag"
     }
 
     private enum CachedKeyInfo {
@@ -275,7 +392,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         lock.lock()
         let (kr, output, outSize) = callSMCLocked(input)
         let validSize = (outSize == MemoryLayout<SMCKeyData_t>.size)
-        if kr == kIOReturnSuccess && validSize && output.result == 0 {
+        if kr == kIOReturnSuccess && validSize && output.result == 0 && output.keyInfo.dataSize > 0 {
             keyInfoCache[FourCC.ch0j] = .found(output.keyInfo)
         } else if validSize && output.result == Self.kSMCKeyNotFoundResult {
             keyInfoCache[FourCC.ch0j] = .notFound
@@ -289,7 +406,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             return .notPresent
         }
         if kr == kIOReturnSuccess && validSize && output.result == 0 {
-            return .supported
+            return output.keyInfo.dataSize > 0 ? .supported : .notPresent
         }
         return .restrictedByOS
     }
@@ -305,23 +422,224 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
     }
 
     public func writeCH0J(_ enabled: Bool) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        try writeAdapterCutoff(enabled, key: .ch0j)
+    }
 
-        let info = try getKeyInfoLocked(code: FourCC.ch0j, keyName: "CH0J")
-        guard info.dataSize >= 1 && info.dataSize <= 32 else {
-            throw SMCError.invalidDataSize(key: "CH0J", expected: 1, actual: Int(info.dataSize))
+    // MARK: - Multi-Backend Apple Silicon Detection & Control
+
+    public func detectChargeControlBackend(powerUI: (any PowerUIControlling)?) -> (backend: ChargeControlBackend, supportedNativeLimits: [Int]) {
+        lock.lock()
+        let bclmUsable = isKeyReadableLocked(code: FourCC.bclm, keyName: "BCLM", minSize: 1)
+        let fwUsable = !bclmUsable
+            && isKeyReadableLocked(code: FourCC.bfF0, keyName: "bfF0", exactSize: 1)
+            && isKeyReadableLocked(code: FourCC.bfD0, keyName: "bfD0", exactSize: 4)
+            && isKeyReadableLocked(code: FourCC.bfE0, keyName: "bfE0", exactSize: 4)
+        let ch0bUsable = !bclmUsable && !fwUsable
+            && isKeyReadableLocked(code: FourCC.ch0b, keyName: "CH0B", minSize: 1)
+            && isKeyReadableLocked(code: FourCC.ch0c, keyName: "CH0C", minSize: 1)
+        let chteUsable = !bclmUsable && !fwUsable && !ch0bUsable
+            && isKeyReadableLocked(code: FourCC.chte, keyName: "CHTE", exactSize: 4)
+        lock.unlock()
+
+        if bclmUsable { return (.intelBCLM, []) }
+        if fwUsable { return (.appleSiliconFirmware, []) }
+        if ch0bUsable { return (.appleSiliconCH0B, []) }
+        if chteUsable { return (.appleSiliconCHTE, []) }
+
+        if let pui = powerUI?.probe(), pui.supported, !pui.availableLimits.isEmpty {
+            return (.appleSiliconPowerUI, pui.availableLimits)
+        }
+        return (.unsupported, [])
+    }
+
+    public func probeAdapterCutoff(backend: ChargeControlBackend) -> (capability: CH0JCapability, key: AdapterCutoffKey?) {
+        if backend == .intelBCLM {
+            let cap = probeCH0J()
+            return (cap, cap == .notPresent ? nil : .ch0j)
         }
 
+        let candidates: [(AdapterCutoffKey, UInt32)] = [
+            (.ch0i, FourCC.ch0i),
+            (.ch0j, FourCC.ch0j),
+            (.chie, FourCC.chie),
+        ]
+        var restrictedKey: AdapterCutoffKey? = nil
+        lock.lock()
+        defer { lock.unlock() }
+        for (key, code) in candidates {
+            let status = probeKeyLocked(code: code, keyName: key.rawValue)
+            switch status {
+            case .usable(let dataSize, _, _) where dataSize >= 1:
+                return (.supported, key)
+            case .restrictedByOS:
+                if restrictedKey == nil { restrictedKey = key }
+            default:
+                continue
+            }
+        }
+        if let restrictedKey {
+            return (.restrictedByOS, restrictedKey)
+        }
+        return (.notPresent, nil)
+    }
+
+    public func readAdapterCutoff(key: AdapterCutoffKey) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let code = Self.fourCC(for: key)
+        let (_, size, bytes) = try readKeyRawLocked(code: code, keyName: key.rawValue)
+        guard size >= 1 else {
+            throw SMCError.invalidDataSize(key: key.rawValue, expected: 1, actual: size)
+        }
+        return bytes.0 != 0
+    }
+
+    public func writeAdapterCutoff(_ inhibited: Bool, key: AdapterCutoffKey) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let code = Self.fourCC(for: key)
+        let info = try getKeyInfoLocked(code: code, keyName: key.rawValue)
+        guard info.dataSize >= 1 && info.dataSize <= 32 else {
+            throw SMCError.invalidDataSize(key: key.rawValue, expected: 1, actual: Int(info.dataSize))
+        }
         var input = SMCKeyData_t()
-        input.key = FourCC.ch0j
+        input.key = code
         input.data8 = Self.kSMCWriteKey
         input.keyInfo.dataSize = info.dataSize
         input.keyInfo.dataType = info.dataType
-        input.bytes.0 = enabled ? 1 : 0
+        // CHIE uses 0x08 to cut adapter power on Tahoe firmware; CH0I/CH0J use 0x01.
+        input.bytes.0 = inhibited ? (key == .chie ? 0x08 : 0x01) : 0x00
 
         let (kr, output, outSize) = callSMCLocked(input)
-        try Self.validateResult(key: "CH0J", kr: kr, result: output.result, outSize: outSize)
+        try Self.validateResult(key: key.rawValue, kr: kr, result: output.result, outSize: outSize)
+    }
+
+    public func readChargingInhibited(backend: ChargeControlBackend) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch backend {
+        case .appleSiliconCH0B:
+            let (_, size, bytes) = try readKeyRawLocked(code: FourCC.ch0b, keyName: "CH0B")
+            guard size >= 1 else {
+                throw SMCError.invalidDataSize(key: "CH0B", expected: 1, actual: size)
+            }
+            return bytes.0 != 0
+        case .appleSiliconCHTE:
+            let (_, size, bytes) = try readKeyRawLocked(code: FourCC.chte, keyName: "CHTE")
+            guard size >= 4 else {
+                throw SMCError.invalidDataSize(key: "CHTE", expected: 4, actual: size)
+            }
+            return bytes.0 != 0 || bytes.1 != 0 || bytes.2 != 0 || bytes.3 != 0
+        default:
+            throw SMCError.keyNotFound(backend.shortBadgeLabel)
+        }
+    }
+
+    public func writeChargingInhibited(_ inhibited: Bool, backend: ChargeControlBackend) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        switch backend {
+        case .appleSiliconCH0B:
+            let byte: UInt8 = inhibited ? 0x02 : 0x00
+            try writeSingleByteKeyLocked(code: FourCC.ch0b, keyName: "CH0B", value: byte)
+            try writeSingleByteKeyLocked(code: FourCC.ch0c, keyName: "CH0C", value: byte)
+        case .appleSiliconCHTE:
+            let info = try getKeyInfoLocked(code: FourCC.chte, keyName: "CHTE")
+            guard info.dataSize == 4 else {
+                throw SMCError.invalidDataSize(key: "CHTE", expected: 4, actual: Int(info.dataSize))
+            }
+            var input = SMCKeyData_t()
+            input.key = FourCC.chte
+            input.data8 = Self.kSMCWriteKey
+            input.keyInfo.dataSize = info.dataSize
+            input.keyInfo.dataType = info.dataType
+            input.bytes.0 = inhibited ? 0x01 : 0x00
+            input.bytes.1 = 0x00
+            input.bytes.2 = 0x00
+            input.bytes.3 = 0x00
+            let (kr, output, outSize) = callSMCLocked(input)
+            try Self.validateResult(key: "CHTE", kr: kr, result: output.result, outSize: outSize)
+        default:
+            throw SMCError.keyNotFound(backend.shortBadgeLabel)
+        }
+    }
+
+    public func readFirmwareChargeLimit() throws -> SMCFirmwareLimitState {
+        lock.lock()
+        defer { lock.unlock() }
+        let (_, actSize, actBytes) = try readKeyRawLocked(code: FourCC.bfF0, keyName: "bfF0")
+        guard actSize == 1 else {
+            throw SMCError.invalidDataSize(key: "bfF0", expected: 1, actual: actSize)
+        }
+        let (_, upperSize, upperBytes) = try readKeyRawLocked(code: FourCC.bfD0, keyName: "bfD0")
+        guard upperSize == 4 else {
+            throw SMCError.invalidDataSize(key: "bfD0", expected: 4, actual: upperSize)
+        }
+        let (_, lowerSize, lowerBytes) = try readKeyRawLocked(code: FourCC.bfE0, keyName: "bfE0")
+        guard lowerSize == 4 else {
+            throw SMCError.invalidDataSize(key: "bfE0", expected: 4, actual: lowerSize)
+        }
+        let upperVal = try Self.decodeUInt32LE([upperBytes.0, upperBytes.1, upperBytes.2, upperBytes.3], key: "bfD0")
+        let lowerVal = try Self.decodeUInt32LE([lowerBytes.0, lowerBytes.1, lowerBytes.2, lowerBytes.3], key: "bfE0")
+        return SMCFirmwareLimitState(
+            active: actBytes.0 == 0x02,
+            lower: UInt8(clamping: lowerVal),
+            upper: UInt8(clamping: upperVal)
+        )
+    }
+
+    public func writeFirmwareChargeLimit(active: Bool, lower: UInt8, upper: UInt8) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active else {
+            try writeSingleByteKeyLocked(code: FourCC.bfF0, keyName: "bfF0", value: 0x00)
+            return
+        }
+        guard lower >= 10 && upper <= 100 && lower < upper else {
+            throw SMCError.smcFailure(key: "bfF0", kr: kIOReturnBadArgument, result: 0)
+        }
+        // Firmware-required write order: deactivate -> upper (LE ui32) -> lower (LE ui32) -> activate.
+        try writeSingleByteKeyLocked(code: FourCC.bfF0, keyName: "bfF0", value: 0x00)
+        try writeUInt32LEKeyLocked(code: FourCC.bfD0, keyName: "bfD0", value: UInt32(upper))
+        try writeUInt32LEKeyLocked(code: FourCC.bfE0, keyName: "bfE0", value: UInt32(lower))
+        try writeSingleByteKeyLocked(code: FourCC.bfF0, keyName: "bfF0", value: 0x02)
+    }
+
+    public func probeAllDiagnosticKeys() -> [(key: String, status: SMCKeyProbeStatus)] {
+        let keys: [(String, UInt32)] = [
+            ("BCLM", FourCC.bclm),
+            ("bfF0", FourCC.bfF0),
+            ("bfD0", FourCC.bfD0),
+            ("bfE0", FourCC.bfE0),
+            ("CH0B", FourCC.ch0b),
+            ("CH0C", FourCC.ch0c),
+            ("CHTE", FourCC.chte),
+            ("CH0I", FourCC.ch0i),
+            ("CH0J", FourCC.ch0j),
+            ("CHIE", FourCC.chie),
+            ("ACLC", FourCC.aclc),
+            ("AC-W", FourCC.ac_w),
+            ("BUIC", FourCC.buic),
+            ("PSTR", FourCC.pstr),
+            ("PDTR", FourCC.pdtr),
+            ("PPBR", FourCC.ppbr),
+            ("B0AP", FourCC.b0ap),
+            ("B0AC", FourCC.b0ac),
+            ("B0AV", FourCC.b0av),
+            ("ID0R", FourCC.id0r),
+            ("VD0R", FourCC.vd0r),
+            ("TB0T", FourCC.tb0t),
+            ("TB1T", FourCC.tb1t),
+            ("TB2T", FourCC.tb2t),
+            ("BC1V", FourCC.bc1v),
+            ("BC2V", FourCC.bc2v),
+            ("BC3V", FourCC.bc3v),
+        ]
+        lock.lock()
+        defer { lock.unlock() }
+        return keys.map { name, code in
+            (key: name, status: probeKeyLocked(code: code, keyName: name))
+        }
     }
 
     public enum CH0JResetStatus: String, Sendable, Equatable {
@@ -359,36 +677,53 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
 
     @discardableResult
     public func resetToAppleDefaults(ch0jCapability: CH0JCapability = .unknown) -> HardwareResetResult {
+        resetHardwareToAppleDefaults(
+            backend: .intelBCLM,
+            adapterKey: .ch0j,
+            ch0jCapability: ch0jCapability,
+            powerUI: nil
+        )
+    }
+
+    @discardableResult
+    public func resetHardwareToAppleDefaults(
+        backend: ChargeControlBackend,
+        adapterKey: AdapterCutoffKey?,
+        ch0jCapability: CH0JCapability = .unknown,
+        powerUI: (any PowerUIControlling)? = nil
+    ) -> HardwareResetResult {
         var ch0jCleared = false
         var ch0jStatus: CH0JResetStatus = .failed
         var ch0jError: String? = nil
 
-        if ch0jCapability == .notPresent {
+        let effectiveKey = adapterKey ?? (backend == .intelBCLM ? .ch0j : nil)
+        if ch0jCapability == .notPresent || effectiveKey == nil {
             ch0jCleared = true
             ch0jStatus = .notPresent
-        } else {
+        } else if let key = effectiveKey {
+            let keyName = key.rawValue
             do {
-                let current = try readCH0J()
-                if current == 0 {
+                let current = try readAdapterCutoff(key: key)
+                if !current {
                     ch0jCleared = true
                     ch0jStatus = .verifiedZero
                 } else {
-                    // Hardware is actively holding CH0J != 0: MUST write 0 and verify readback.
+                    // Hardware is actively holding adapter cutoff != 0: MUST write 0 and verify readback.
                     do {
-                        try writeCH0J(false)
-                        let readback = try readCH0J()
-                        if readback == 0 {
+                        try writeAdapterCutoff(false, key: key)
+                        let readback = try readAdapterCutoff(key: key)
+                        if !readback {
                             ch0jCleared = true
                             ch0jStatus = .verifiedZero
                         } else {
                             ch0jCleared = false
                             ch0jStatus = .failed
-                            ch0jError = "CH0J readback after reset was \(readback) (expected 0)"
+                            ch0jError = "\(keyName) readback after reset remained active (expected 0)"
                         }
                     } catch {
                         ch0jCleared = false
                         ch0jStatus = .failed
-                        ch0jError = "CH0J is active (\(current)) and could not be cleared: \(error.localizedDescription)"
+                        ch0jError = "\(keyName) is active and could not be cleared: \(error.localizedDescription)"
                     }
                 }
             } catch SMCError.keyNotFound {
@@ -397,15 +732,15 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             } catch let readErr {
                 // Initial read failed (restricted or transient error): attempt bounded clear + readback.
                 do {
-                    try writeCH0J(false)
-                    let readback = try readCH0J()
-                    if readback == 0 {
+                    try writeAdapterCutoff(false, key: key)
+                    let readback = try readAdapterCutoff(key: key)
+                    if !readback {
                         ch0jCleared = true
                         ch0jStatus = .verifiedZero
                     } else {
                         ch0jCleared = false
                         ch0jStatus = .failed
-                        ch0jError = "CH0J readback after reset was \(readback) (expected 0)"
+                        ch0jError = "\(keyName) readback after reset remained active (expected 0)"
                     }
                 } catch SMCError.keyNotFound {
                     ch0jCleared = true
@@ -416,39 +751,82 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
                         ch0jStatus = .failed
                         ch0jError = SMCError.notPrivileged.localizedDescription
                     } else {
-                        // macOS blocks both reading and writing CH0J on this host; report unverified explicitly.
+                        // macOS blocks both reading and writing this cutoff key on this host; report unverified explicitly.
                         ch0jCleared = true
                         ch0jStatus = .restrictedUnverified
                     }
                 } catch {
                     ch0jCleared = false
                     ch0jStatus = .failed
-                    ch0jError = "CH0J read failed (\(readErr.localizedDescription)); clear failed (\(error.localizedDescription))"
+                    ch0jError = "\(keyName) read failed (\(readErr.localizedDescription)); clear failed (\(error.localizedDescription))"
                 }
             }
         }
 
-        var bclmApplied = false
-        var bclmError: String? = nil
-        do {
-            try writeBCLM(100)
-            let readback = try readBCLM()
-            if readback == 100 {
-                bclmApplied = true
-            } else {
-                bclmApplied = false
-                bclmError = "BCLM readback after reset was \(readback)% (expected 100%)"
+        var chargeResetApplied = false
+        var chargeResetError: String? = nil
+        switch backend {
+        case .intelBCLM:
+            do {
+                try writeBCLM(100)
+                let readback = try readBCLM()
+                if readback == 100 {
+                    chargeResetApplied = true
+                } else {
+                    chargeResetError = "BCLM readback after reset was \(readback)% (expected 100%)"
+                }
+            } catch {
+                chargeResetError = error.localizedDescription
             }
-        } catch {
-            bclmApplied = false
-            bclmError = error.localizedDescription
+        case .appleSiliconFirmware:
+            do {
+                try writeFirmwareChargeLimit(active: false, lower: 95, upper: 100)
+                let readback = try readFirmwareChargeLimit()
+                if !readback.active {
+                    chargeResetApplied = true
+                } else {
+                    chargeResetError = "Firmware limit bfF0 remained active after reset"
+                }
+            } catch {
+                chargeResetError = error.localizedDescription
+            }
+        case .appleSiliconCH0B, .appleSiliconCHTE:
+            do {
+                try writeChargingInhibited(false, backend: backend)
+                let readback = try readChargingInhibited(backend: backend)
+                if !readback {
+                    chargeResetApplied = true
+                } else {
+                    chargeResetError = "\(backend.shortBadgeLabel) remained inhibited after reset"
+                }
+            } catch {
+                chargeResetError = error.localizedDescription
+            }
+        case .appleSiliconPowerUI:
+            guard let powerUI else {
+                chargeResetError = "PowerUI client unavailable during reset"
+                break
+            }
+            do {
+                try powerUI.disable()
+                let state = try powerUI.getLimit()
+                if !state.enabled {
+                    chargeResetApplied = true
+                } else {
+                    chargeResetError = "PowerUI native limit remained enabled after reset"
+                }
+            } catch {
+                chargeResetError = error.localizedDescription
+            }
+        case .unsupported:
+            chargeResetApplied = true
         }
 
         return HardwareResetResult(
-            bclmApplied: bclmApplied,
+            bclmApplied: chargeResetApplied,
             ch0jCleared: ch0jCleared,
             ch0jStatus: ch0jStatus,
-            bclmError: bclmError,
+            bclmError: chargeResetError,
             ch0jError: ch0jError
         )
     }
@@ -507,7 +885,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             snap.systemW = (try? readFloatValueLocked(code: FourCC.pstr, keyName: "PSTR")).flatMap { $0.isFinite ? $0 : nil }
         }
         if includeAdapterPower {
-            snap.adapterW = (try? readFloatValueLocked(code: FourCC.pdtr, keyName: "PDTR")).flatMap { $0.isFinite ? $0 : nil }
+            snap.adapterW = readAdapterPowerWattsLocked()
         }
         if includeBatteryPower {
             // On MacBookPro16,1 B0AP is negative when charging and positive when discharging.
@@ -551,7 +929,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
 
     private func readPowerMetricsLocked() -> (systemW: Double?, adapterW: Double?, batteryW: Double?) {
         let systemW = (try? readFloatValueLocked(code: FourCC.pstr, keyName: "PSTR")).flatMap { $0.isFinite ? $0 : nil }
-        let adapterW = (try? readFloatValueLocked(code: FourCC.pdtr, keyName: "PDTR")).flatMap { $0.isFinite ? $0 : nil }
+        let adapterW = readAdapterPowerWattsLocked()
         // On MacBookPro16,1 B0AP is negative when charging and positive when discharging.
         // Negate so returned batteryW is positive when charging and negative when discharging.
         let batteryW: Double? = (try? readFloatValueLocked(code: FourCC.b0ap, keyName: "B0AP")).flatMap { raw in
@@ -560,6 +938,19 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             return negated == 0.0 ? 0.0 : negated
         }
         return (systemW: systemW, adapterW: adapterW, batteryW: batteryW)
+    }
+
+    private func readAdapterPowerWattsLocked() -> Double? {
+        if let pdtr = (try? readFloatValueLocked(code: FourCC.pdtr, keyName: "PDTR")).flatMap({ $0.isFinite ? $0 : nil }) {
+            return pdtr
+        }
+        // Fallback for Apple Silicon Macs missing PowerTelemetryData / PDTR (e.g., M4 Pro on macOS 15).
+        if let v = try? readFloatValueLocked(code: FourCC.vd0r, keyName: "VD0R"),
+           let i = try? readFloatValueLocked(code: FourCC.id0r, keyName: "ID0R"),
+           v.isFinite, i.isFinite, v >= 0, i >= 0 {
+            return v * i
+        }
+        return nil
     }
 
     private func readCellVoltagesLocked() -> [Int] {
@@ -620,8 +1011,108 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             throw SMCError.keyNotFound(keyName)
         }
         try Self.validateResult(key: keyName, kr: kr, result: output.result, outSize: outSize)
+        guard output.keyInfo.dataSize > 0 else {
+            // macOS 27 Beta 4+ exposes zero-size placeholders for gated legacy keys; never cache as usable.
+            throw SMCError.invalidDataSize(key: keyName, expected: 1, actual: 0)
+        }
         keyInfoCache[code] = .found(output.keyInfo)
         return output.keyInfo
+    }
+
+    private func isKeyReadableLocked(code: UInt32, keyName: String, minSize: Int = 1, exactSize: Int? = nil) -> Bool {
+        guard case .usable(let dataSize, _, _) = probeKeyLocked(code: code, keyName: keyName) else {
+            return false
+        }
+        if let exactSize {
+            return dataSize == exactSize
+        }
+        return dataSize >= minSize
+    }
+
+    private func probeKeyLocked(code: UInt32, keyName: String) -> SMCKeyProbeStatus {
+        var input = SMCKeyData_t()
+        input.key = code
+        input.data8 = Self.kSMCGetKeyInfo
+        let (kr, output, outSize) = callSMCLocked(input)
+        let validSize = (outSize == MemoryLayout<SMCKeyData_t>.size)
+        if kr == kIOReturnNotPrivileged || kr == kIOReturnNotPermitted || (validSize && output.result == Self.kSMCNotWritableResult) {
+            return .restrictedByOS
+        }
+        if validSize && output.result == Self.kSMCKeyNotFoundResult {
+            keyInfoCache[code] = .notFound
+            return .notPresent
+        }
+        guard kr == kIOReturnSuccess && validSize && output.result == 0 else {
+            return .error(String(format: "GetKeyInfo failed (kr=0x%08x, result=0x%02x)", kr, output.result))
+        }
+        let size = Int(output.keyInfo.dataSize)
+        let typeStr = Self.fourCharString(output.keyInfo.dataType)
+        guard size > 0 else {
+            return .zeroSizePlaceholder(dataType: typeStr)
+        }
+        guard size <= 32 else {
+            return .error("Unexpected dataSize \(size)")
+        }
+        keyInfoCache[code] = .found(output.keyInfo)
+
+        var readInput = SMCKeyData_t()
+        readInput.key = code
+        readInput.keyInfo.dataSize = output.keyInfo.dataSize
+        readInput.data8 = Self.kSMCReadKey
+        let (rkr, rout, rsize) = callSMCLocked(readInput)
+        let rValidSize = (rsize == MemoryLayout<SMCKeyData_t>.size)
+        if rkr == kIOReturnNotPrivileged || rkr == kIOReturnNotPermitted || (rValidSize && rout.result == Self.kSMCNotWritableResult) {
+            return .restrictedByOS
+        }
+        guard rkr == kIOReturnSuccess && rValidSize && rout.result == 0 else {
+            return .error(String(format: "ReadKey failed (kr=0x%08x, result=0x%02x)", rkr, rout.result))
+        }
+        let bytes = withUnsafeBytes(of: rout.bytes) { raw in
+            Array(raw.prefix(size))
+        }
+        return .usable(dataSize: size, dataType: typeStr, rawBytes: bytes)
+    }
+
+    private func writeSingleByteKeyLocked(code: UInt32, keyName: String, value: UInt8) throws {
+        let info = try getKeyInfoLocked(code: code, keyName: keyName)
+        guard info.dataSize >= 1 && info.dataSize <= 32 else {
+            throw SMCError.invalidDataSize(key: keyName, expected: 1, actual: Int(info.dataSize))
+        }
+        var input = SMCKeyData_t()
+        input.key = code
+        input.data8 = Self.kSMCWriteKey
+        input.keyInfo.dataSize = info.dataSize
+        input.keyInfo.dataType = info.dataType
+        input.bytes.0 = value
+        let (kr, output, outSize) = callSMCLocked(input)
+        try Self.validateResult(key: keyName, kr: kr, result: output.result, outSize: outSize)
+    }
+
+    private func writeUInt32LEKeyLocked(code: UInt32, keyName: String, value: UInt32) throws {
+        let info = try getKeyInfoLocked(code: code, keyName: keyName)
+        guard info.dataSize == 4 else {
+            throw SMCError.invalidDataSize(key: keyName, expected: 4, actual: Int(info.dataSize))
+        }
+        let encoded = Self.encodeUInt32LE(value)
+        var input = SMCKeyData_t()
+        input.key = code
+        input.data8 = Self.kSMCWriteKey
+        input.keyInfo.dataSize = info.dataSize
+        input.keyInfo.dataType = info.dataType
+        input.bytes.0 = encoded.0
+        input.bytes.1 = encoded.1
+        input.bytes.2 = encoded.2
+        input.bytes.3 = encoded.3
+        let (kr, output, outSize) = callSMCLocked(input)
+        try Self.validateResult(key: keyName, kr: kr, result: output.result, outSize: outSize)
+    }
+
+    private static func fourCC(for key: AdapterCutoffKey) -> UInt32 {
+        switch key {
+        case .ch0j: return FourCC.ch0j
+        case .ch0i: return FourCC.ch0i
+        case .chie: return FourCC.chie
+        }
     }
 
     private func readKeyRawLocked(
@@ -759,6 +1250,25 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             | (UInt32(bytes[1]) << 16)
             | (UInt32(bytes[2]) << 8)
             | UInt32(bytes[3])
+    }
+
+    internal static func decodeUInt32LE(_ bytes: [UInt8], key: String = "") throws -> UInt32 {
+        guard bytes.count >= 4 else {
+            throw SMCError.invalidDataSize(key: key, expected: 4, actual: bytes.count)
+        }
+        return UInt32(bytes[0])
+            | (UInt32(bytes[1]) << 8)
+            | (UInt32(bytes[2]) << 16)
+            | (UInt32(bytes[3]) << 24)
+    }
+
+    internal static func encodeUInt32LE(_ value: UInt32) -> (UInt8, UInt8, UInt8, UInt8) {
+        (
+            UInt8(value & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 24) & 0xFF)
+        )
     }
 
     internal static func decodeSP78(_ bytes: [UInt8], key: String = "") throws -> Double {

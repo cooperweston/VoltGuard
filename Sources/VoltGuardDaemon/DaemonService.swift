@@ -11,6 +11,7 @@ final class DaemonService: @unchecked Sendable {
     private let pid = getpid()
 
     private let smc: any SMCControlling
+    private let powerUI: any PowerUIControlling
     private let batteryReader = BatteryReader()
     private let controller = BatteryController()
 
@@ -23,6 +24,9 @@ final class DaemonService: @unchecked Sendable {
     private var config: VoltGuardConfig
     private var configRevision: UInt64 = 1
     private var runtimeState: ControllerRuntimeState
+    private var chargeControlBackend: ChargeControlBackend = .intelBCLM
+    private var adapterCutoffKey: AdapterCutoffKey? = nil
+    private var supportedNativeLimits: [Int] = []
     private var ch0jCapability: CH0JCapability = .unknown
     private var ch0jHardwareState: CH0JHardwareState = .unknown
     private var ch0jPendingRecovery = false
@@ -34,6 +38,9 @@ final class DaemonService: @unchecked Sendable {
     // Tracked hardware application & verification state
     private var lastKnownBclm: Int?
     private var lastKnownCh0j: Int?
+    private var lastKnownChargingInhibited: Bool?
+    private var lastKnownFirmwareLimit: SMCFirmwareLimitState?
+    private var lastKnownPowerUIState: (limit: Int, enabled: Bool)?
     private var lastAppliedBclm: Int?
     private var lastHardwareError: String?
     private var lastPersistenceError: String?
@@ -87,8 +94,9 @@ final class DaemonService: @unchecked Sendable {
     private static let mutationReuseTTLNs: UInt64 = 400_000_000
     private static let bclmVerifyIntervalNs: UInt64 = 60_000_000_000
 
-    init(smc: (any SMCControlling)? = nil) throws {
+    init(smc: (any SMCControlling)? = nil, powerUI: (any PowerUIControlling)? = nil) throws {
         self.smc = try smc ?? SMCClient()
+        self.powerUI = powerUI ?? PowerUIClient()
         self.config = ConfigStore.loadOrCreateDefault()
         var loadedState = ConfigStore.loadRuntimeState()
         loadedState.resetSavingsBaseline()
@@ -130,53 +138,89 @@ final class DaemonService: @unchecked Sendable {
             }
 
             self.powerWatcherReady = watcherReady
-            let probed = self.smc.probeCH0J()
+            let detected = self.smc.detectChargeControlBackend(powerUI: self.powerUI)
+            self.chargeControlBackend = detected.backend
+            self.supportedNativeLimits = detected.supportedNativeLimits
 
-            // Observe actual CH0J hardware state BEFORE applying sleep-protection capability restrictions,
+            let adapterProbe = self.smc.probeAdapterCutoff(backend: self.chargeControlBackend)
+            let probed = adapterProbe.capability
+            self.adapterCutoffKey = adapterProbe.key
+
+            // Observe actual adapter-cutoff hardware state BEFORE applying sleep-protection restrictions,
             // so a leftover cutoff from an abnormal termination is always discovered and recovered.
-            if probed == .notPresent {
+            if probed == .notPresent || adapterProbe.key == nil {
                 self.ch0jHardwareState = .inactive
                 self.lastKnownCh0j = nil
-            } else {
+            } else if let cutoffKey = adapterProbe.key {
                 do {
-                    let ch0j = try self.smc.readCH0J()
-                    self.lastKnownCh0j = Int(ch0j)
-                    self.ch0jHardwareState = (ch0j != 0) ? .active : .inactive
-                    DaemonLogger.info("Initial SMC CH0J = \(ch0j)")
+                    let active = try self.smc.readAdapterCutoff(key: cutoffKey)
+                    self.lastKnownCh0j = active ? 1 : 0
+                    self.ch0jHardwareState = active ? .active : .inactive
+                    DaemonLogger.info("Initial SMC \(cutoffKey.rawValue) = \(active ? 1 : 0)")
                 } catch SMCError.keyNotFound {
                     self.ch0jHardwareState = .inactive
                     self.lastKnownCh0j = nil
                 } catch {
                     self.ch0jHardwareState = .unknown
                     self.lastKnownCh0j = nil
-                    DaemonLogger.warn("Initial SMC CH0J read unavailable: \(error.localizedDescription)")
+                    DaemonLogger.warn("Initial SMC \(cutoffKey.rawValue) read unavailable: \(error.localizedDescription)")
                 }
             }
 
             if !watcherReady && probed == .supported {
-                DaemonLogger.warn("PowerWatcher unavailable; disabling automatic AC cutoff (CH0J) for sleep safety.")
+                DaemonLogger.warn("PowerWatcher unavailable; disabling automatic AC cutoff for sleep safety.")
                 self.ch0jCapability = .restrictedByOS
             } else {
                 self.ch0jCapability = probed
             }
-            DaemonLogger.info("Hardware probe complete: CH0J capability = \(self.ch0jCapability.rawValue) (sleepProtection=\(watcherReady), observed=\(self.ch0jHardwareState))")
+            DaemonLogger.info(
+                "Hardware probe complete: backend=\(self.chargeControlBackend.rawValue), " +
+                "adapterCutoff=\(self.adapterCutoffKey?.rawValue ?? "none") (\(self.ch0jCapability.rawValue)), " +
+                "sleepProtection=\(watcherReady), observed=\(self.ch0jHardwareState)"
+            )
 
-            if let bclm = try? self.smc.readBCLM() {
-                self.lastKnownBclm = Int(bclm)
-                self.lastHardwareVerifiedAt = Date()
-                self.lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
-                DaemonLogger.info("Initial SMC BCLM = \(bclm)")
-            } else {
-                DaemonLogger.warn("Could not read initial SMC BCLM")
+            switch self.chargeControlBackend {
+            case .intelBCLM:
+                if let bclm = try? self.smc.readBCLM() {
+                    self.lastKnownBclm = Int(bclm)
+                    self.lastHardwareVerifiedAt = Date()
+                    self.lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                    DaemonLogger.info("Initial SMC BCLM = \(bclm)")
+                } else {
+                    DaemonLogger.warn("Could not read initial SMC BCLM")
+                }
+            case .appleSiliconFirmware:
+                if let fw = try? self.smc.readFirmwareChargeLimit() {
+                    self.lastKnownFirmwareLimit = fw
+                    self.lastHardwareVerifiedAt = Date()
+                    self.lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                    DaemonLogger.info("Initial Apple Silicon firmware limit: active=\(fw.active), lower=\(fw.lower)%, upper=\(fw.upper)%")
+                }
+            case .appleSiliconCH0B, .appleSiliconCHTE:
+                if let inhibited = try? self.smc.readChargingInhibited(backend: self.chargeControlBackend) {
+                    self.lastKnownChargingInhibited = inhibited
+                    self.lastHardwareVerifiedAt = Date()
+                    self.lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                    DaemonLogger.info("Initial \(self.chargeControlBackend.shortBadgeLabel) inhibited = \(inhibited)")
+                }
+            case .appleSiliconPowerUI:
+                if let state = try? self.powerUI.getLimit() {
+                    self.lastKnownPowerUIState = state
+                    self.lastHardwareVerifiedAt = Date()
+                    self.lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                    DaemonLogger.info("Initial PowerUI limit: enabled=\(state.enabled), limit=\(state.limit)%, discrete=\(self.supportedNativeLimits)")
+                }
+            case .unsupported:
+                DaemonLogger.warn("No writable charge-control backend detected; running in read-only diagnostic mode.")
             }
 
-            // If CH0J was left active (e.g. after a crash) and we are not permitted or configured to hold it, clear immediately.
+            // If adapter cutoff was left active (e.g. after a crash) and we are not permitted or configured to hold it, clear immediately.
             let shouldRecoverStartupCh0j = self.ch0jHardwareState == .active
                 && (!watcherReady || self.ch0jCapability != .supported || (self.config.dischargeTargetUI == nil && !self.config.calibration.isActive))
             if shouldRecoverStartupCh0j {
-                DaemonLogger.warn("Detected active SMC CH0J=1 on startup; attempting immediate recovery clear.")
+                DaemonLogger.warn("Detected active adapter cutoff on startup; attempting immediate recovery clear.")
                 if !self.clearCH0JLocked(reason: "startupRecovery") {
-                    DaemonLogger.error("CRITICAL: Unable to clear leftover SMC CH0J=1 during startup recovery")
+                    DaemonLogger.error("CRITICAL: Unable to clear leftover adapter cutoff during startup recovery")
                 }
             }
 
@@ -518,8 +562,11 @@ final class DaemonService: @unchecked Sendable {
                     forceFullSMC: false,
                     reuseCurrentTelemetry: (nowNs &- self.lastFastRefreshNs) < Self.mutationReuseTTLNs
                 )
+                let limitMsg = self.chargeControlBackend.isIntelBCLM
+                    ? "Charge limit set to \(self.config.chargeLimitUI)% (target BCLM \(self.config.effectiveHardwareLimitForTarget))"
+                    : "Charge limit set to \(self.config.chargeLimitUI)% (\(self.chargeControlBackend.shortBadgeLabel))"
                 return self.encodeMutationResponseLocked(
-                    successMessage: "Charge limit set to \(self.config.chargeLimitUI)% (target BCLM \(self.config.effectiveHardwareLimitForTarget))",
+                    successMessage: limitMsg,
                     hardwareError: hwErr,
                     nowNs: nowNs
                 )
@@ -711,10 +758,26 @@ final class DaemonService: @unchecked Sendable {
                 )
 
             case .resetToDefaults:
-                let resetResult = self.smc.resetToAppleDefaults(ch0jCapability: self.ch0jCapability)
+                let resetResult = self.smc.resetHardwareToAppleDefaults(
+                    backend: self.chargeControlBackend,
+                    adapterKey: self.adapterCutoffKey,
+                    ch0jCapability: self.ch0jCapability,
+                    powerUI: self.powerUI
+                )
                 if resetResult.bclmApplied {
-                    self.lastKnownBclm = 100
-                    self.lastAppliedBclm = 100
+                    if self.chargeControlBackend.isIntelBCLM {
+                        self.lastKnownBclm = 100
+                        self.lastAppliedBclm = 100
+                    } else if self.chargeControlBackend == .appleSiliconFirmware {
+                        self.lastKnownFirmwareLimit = SMCFirmwareLimitState(active: false, lower: 95, upper: 100)
+                        self.lastAppliedBclm = 100
+                    } else if self.chargeControlBackend.usesSoftwareChargingSwitch {
+                        self.lastKnownChargingInhibited = false
+                        self.lastAppliedBclm = 100
+                    } else if self.chargeControlBackend == .appleSiliconPowerUI {
+                        self.lastKnownPowerUIState = (limit: 100, enabled: false)
+                        self.lastAppliedBclm = 100
+                    }
                     self.lastHardwareVerifiedAt = Date()
                 }
                 switch resetResult.ch0jStatus {
@@ -757,41 +820,51 @@ final class DaemonService: @unchecked Sendable {
                     self.lastHardwareError = errMsg.isEmpty ? "Hardware reset could not be verified" : errMsg
                     DaemonLogger.error("Reset to Apple defaults failed: \(self.lastHardwareError ?? "")")
                     return self.encodeErrorResponseLocked(
-                        error: "SMC reset incomplete: \(self.lastHardwareError ?? "unknown error")",
+                        error: "Hardware reset incomplete: \(self.lastHardwareError ?? "unknown error")",
                         nowNs: nowNs
                     )
                 }
 
                 self.lastHardwareError = nil
                 _ = self.runControlCycleLocked(forceReapply: false, reason: "resetToDefaults", forceFullSMC: false)
+                let cutoffLabel = self.adapterCutoffKey?.rawValue ?? "AC cutoff"
                 let ch0jSummary: String
                 switch resetResult.ch0jStatus {
                 case .verifiedZero:
-                    ch0jSummary = "CH0J=0 verified"
+                    ch0jSummary = "\(cutoffLabel)=0 verified"
                 case .notPresent:
-                    ch0jSummary = "CH0J not present"
+                    ch0jSummary = "\(cutoffLabel) not present"
                 case .restrictedUnverified:
-                    ch0jSummary = "CH0J restricted by macOS (unverified)"
+                    ch0jSummary = "\(cutoffLabel) restricted by macOS (unverified)"
                 case .failed:
-                    ch0jSummary = "CH0J failed"
+                    ch0jSummary = "\(cutoffLabel) failed"
                 }
-                DaemonLogger.info("Reset SMC to Apple defaults (BCLM=100 verified, \(ch0jSummary), limiter disabled; preserved saved limit \(self.config.chargeLimitUI)%)")
+                let chargeSummary = self.chargeControlBackend.isIntelBCLM
+                    ? "BCLM=100 verified"
+                    : "\(self.chargeControlBackend.shortBadgeLabel) reset verified"
+                DaemonLogger.info("Reset hardware to Apple defaults (\(chargeSummary), \(ch0jSummary), limiter disabled; preserved saved limit \(self.config.chargeLimitUI)%)")
                 return self.encodeResponseLocked(
-                    message: "Restored Apple defaults (BCLM=100 verified, \(ch0jSummary), limiter disabled)",
+                    message: "Restored Apple defaults (\(chargeSummary), \(ch0jSummary), limiter disabled)",
                     nowNs: nowNs
                 )
 
             case .probeHardware:
-                let probed = self.smc.probeCH0J()
-                // Preserve a verified runtime write denial or missing sleep protection; never let a key-info
-                // lookup falsely upgrade `.restrictedByOS` back to `.supported`.
+                let detected = self.smc.detectChargeControlBackend(powerUI: self.powerUI)
+                self.chargeControlBackend = detected.backend
+                self.supportedNativeLimits = detected.supportedNativeLimits
+
+                let adapterProbe = self.smc.probeAdapterCutoff(backend: self.chargeControlBackend)
+                let probed = adapterProbe.capability
                 if probed == .notPresent {
                     self.ch0jCapability = .notPresent
+                    self.adapterCutoffKey = nil
                     self.ch0jHardwareState = .inactive
                 } else if self.ch0jCapability == .restrictedByOS || !self.powerWatcherReady {
                     self.ch0jCapability = .restrictedByOS
+                    if self.adapterCutoffKey == nil { self.adapterCutoffKey = adapterProbe.key }
                 } else {
                     self.ch0jCapability = probed
+                    self.adapterCutoffKey = adapterProbe.key
                 }
                 let telemetry = self.batteryReader.readTelemetry(
                     smc: self.smc,
@@ -802,9 +875,10 @@ final class DaemonService: @unchecked Sendable {
                 if telemetry.smcCh0jFresh, let ch0jVal = telemetry.smcCh0j {
                     self.ch0jHardwareState = (ch0jVal != 0) ? .active : .inactive
                 }
-                let bclmDesc = telemetry.smcBclm.map(String.init) ?? "unreadable"
+                let bclmDesc = telemetry.smcBclm.map(String.init) ?? "n/a"
                 let ch0jDesc = telemetry.smcCh0j.map(String.init) ?? "n/a"
-                let diag = "Hardware Probe: BCLM=\(bclmDesc), CH0J=\(self.ch0jCapability.rawValue) (raw=\(ch0jDesc)), UI SoC=\(telemetry.uiSoc)%, Raw SoC=\(telemetry.rawSoc)%, Temp=\(String(format: "%.1f", telemetry.temperatureC))°C"
+                let cutoffName = self.adapterCutoffKey?.rawValue ?? "none"
+                let diag = "Hardware Probe: backend=\(self.chargeControlBackend.rawValue), BCLM=\(bclmDesc), cutoff=\(cutoffName):\(self.ch0jCapability.rawValue) (raw=\(ch0jDesc)), UI SoC=\(telemetry.uiSoc)%, Raw SoC=\(telemetry.rawSoc)%, Temp=\(String(format: "%.1f", telemetry.temperatureC))°C"
                 DaemonLogger.info(diag)
                 self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
                 return self.encodeResponseLocked(message: diag, nowNs: nowNs)
@@ -834,6 +908,8 @@ final class DaemonService: @unchecked Sendable {
             baseDelay = 3.0
         } else if config.topUpActive {
             baseDelay = lastTelemetry.isCharging ? 3.0 : 10.0
+        } else if chargeControlBackend.usesSoftwareChargingSwitch && lastTelemetry.isCharging && config.enabled && config.chargeLimitUI < 100 {
+            baseDelay = 5.0
         } else if lastTelemetry.isCharging && config.heatProtectionEnabled {
             baseDelay = 10.0
         } else {
@@ -991,6 +1067,7 @@ final class DaemonService: @unchecked Sendable {
             config: config,
             state: runtimeState,
             ch0jCapability: ch0jCapability,
+            backend: chargeControlBackend,
             isSleeping: isSleeping,
             now: evalNow,
             calendar: .current,
@@ -1006,6 +1083,9 @@ final class DaemonService: @unchecked Sendable {
 
         var hardwareError: String? = nil
         var bclmEnforced = true
+        let verifyHardware = forceReapply
+            || (lastBclmVerifyNs == 0)
+            || ((nowNs &- lastBclmVerifyNs) >= Self.bclmVerifyIntervalNs)
 
         // Helper to apply BCLM and verify via hardware readback before updating verification timestamp
         func applyBclmIfNeeded(_ target: UInt8, force: Bool) {
@@ -1047,17 +1127,20 @@ final class DaemonService: @unchecked Sendable {
             }
         }
 
-        applyBclmIfNeeded(decision.targetBclm, force: forceReapply)
-
-        // Helper to downgrade CH0J capability and immediately re-evaluate safe manual fallback in the same cycle.
-        func fallbackFromCH0J(to downgradedCapability: CH0JCapability, observedState: CH0JHardwareState) {
-            ch0jCapability = downgradedCapability
-            ch0jHardwareState = observedState
+        func tryFallbackToPowerUI(from failedBackend: ChargeControlBackend, error: Error) -> Bool {
+            let pui = powerUI.probe()
+            guard pui.supported, !pui.availableLimits.isEmpty else {
+                return false
+            }
+            DaemonLogger.warn("\(failedBackend.displayName) denied by OS (\(error.localizedDescription)); falling back to PowerUI native charge limiting.")
+            chargeControlBackend = .appleSiliconPowerUI
+            supportedNativeLimits = pui.availableLimits
             decision = controller.evaluate(
                 telemetry: telemetry,
                 config: config,
                 state: runtimeState,
                 ch0jCapability: ch0jCapability,
+                backend: chargeControlBackend,
                 isSleeping: isSleeping,
                 now: evalNow,
                 calendar: .current,
@@ -1069,11 +1152,189 @@ final class DaemonService: @unchecked Sendable {
                 scheduleSaveConfigLocked()
             }
             runtimeState = decision.updatedState
-            applyBclmIfNeeded(decision.targetBclm, force: false)
+            return true
         }
 
-        // Apply CH0J only when supported and changed; verify activation with readback. If macOS denies CH0J write
+        func applyChargeControl(force: Bool, allowPowerUIFallback: Bool) {
+            switch chargeControlBackend {
+            case .intelBCLM:
+                applyBclmIfNeeded(decision.targetBclm, force: force)
+
+            case .appleSiliconCH0B, .appleSiliconCHTE:
+                let desiredInhibited = !decision.targetChargingEnabled
+                let currentInhibited: Bool? = (verifyHardware || lastKnownChargingInhibited == nil)
+                    ? (try? smc.readChargingInhibited(backend: chargeControlBackend))
+                    : lastKnownChargingInhibited
+                if !force && currentInhibited == desiredInhibited {
+                    lastKnownChargingInhibited = desiredInhibited
+                    bclmEnforced = true
+                    return
+                }
+                do {
+                    try smc.writeChargingInhibited(desiredInhibited, backend: chargeControlBackend)
+                    let readback = try smc.readChargingInhibited(backend: chargeControlBackend)
+                    lastKnownChargingInhibited = readback
+                    lastAppliedBclm = Int(decision.targetBclm)
+                    telemetry.smcChargingInhibited = readback
+                    if readback == desiredInhibited {
+                        bclmEnforced = true
+                        lastHardwareVerifiedAt = Date()
+                        lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                        DaemonLogger.info(
+                            "Applied & verified \(chargeControlBackend.shortBadgeLabel) inhibited=\(readback) " +
+                            "[reason=\(reason), mode=\(decision.mode.rawValue), uiSoC=\(telemetry.uiSoc)%]"
+                        )
+                    } else {
+                        bclmEnforced = false
+                        let msg = "\(chargeControlBackend.shortBadgeLabel) readback mismatch: wrote inhibited=\(desiredInhibited), read \(readback)"
+                        hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                        DaemonLogger.error("\(msg) [\(reason)]")
+                    }
+                } catch SMCError.notPrivileged where allowPowerUIFallback && tryFallbackToPowerUI(from: chargeControlBackend, error: SMCError.notPrivileged) {
+                    applyChargeControl(force: true, allowPowerUIFallback: false)
+                } catch {
+                    bclmEnforced = false
+                    let msg = "Failed writing/verifying \(chargeControlBackend.shortBadgeLabel): \(error.localizedDescription)"
+                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                    DaemonLogger.error("\(msg) [\(reason)]")
+                }
+
+            case .appleSiliconFirmware:
+                let desired = SMCFirmwareLimitState(
+                    active: decision.targetFirmwareActive,
+                    lower: decision.targetFirmwareLower,
+                    upper: decision.targetFirmwareUpper
+                )
+                let current: SMCFirmwareLimitState? = (verifyHardware || lastKnownFirmwareLimit == nil)
+                    ? (try? smc.readFirmwareChargeLimit())
+                    : lastKnownFirmwareLimit
+                let matches: Bool = {
+                    guard let current else { return false }
+                    if !desired.active { return !current.active }
+                    return current == desired
+                }()
+                if !force && matches {
+                    lastKnownFirmwareLimit = current
+                    bclmEnforced = true
+                    return
+                }
+                do {
+                    try smc.writeFirmwareChargeLimit(
+                        active: desired.active,
+                        lower: desired.lower,
+                        upper: desired.upper
+                    )
+                    let readback = try smc.readFirmwareChargeLimit()
+                    lastKnownFirmwareLimit = readback
+                    lastAppliedBclm = Int(decision.targetBclm)
+                    telemetry.smcFirmwareUpper = Int(readback.upper)
+                    telemetry.smcFirmwareLower = Int(readback.lower)
+                    let verified = (!desired.active && !readback.active) || (desired.active && readback == desired)
+                    if verified {
+                        bclmEnforced = true
+                        lastHardwareVerifiedAt = Date()
+                        lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                        DaemonLogger.info(
+                            "Applied & verified firmware limit active=\(readback.active) \(readback.lower)%-\(readback.upper)% [reason=\(reason)]"
+                        )
+                    } else {
+                        bclmEnforced = false
+                        let msg = "Firmware limit readback mismatch: desired active=\(desired.active) \(desired.lower)-\(desired.upper), got active=\(readback.active) \(readback.lower)-\(readback.upper)"
+                        hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                        DaemonLogger.error("\(msg) [\(reason)]")
+                    }
+                } catch SMCError.notPrivileged where allowPowerUIFallback && tryFallbackToPowerUI(from: chargeControlBackend, error: SMCError.notPrivileged) {
+                    applyChargeControl(force: true, allowPowerUIFallback: false)
+                } catch {
+                    bclmEnforced = false
+                    let msg = "Failed writing/verifying firmware limit: \(error.localizedDescription)"
+                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                    DaemonLogger.error("\(msg) [\(reason)]")
+                }
+
+            case .appleSiliconPowerUI:
+                let wantActive = decision.targetFirmwareActive && decision.targetFirmwareUpper < 100
+                let targetLimit = wantActive
+                    ? PowerUIClient.snapLimit(Int(decision.targetFirmwareUpper), to: supportedNativeLimits)
+                    : 100
+                let current: (limit: Int, enabled: Bool)? = (verifyHardware || lastKnownPowerUIState == nil)
+                    ? (try? powerUI.getLimit())
+                    : lastKnownPowerUIState
+                let matches: Bool = {
+                    guard let current else { return false }
+                    if !wantActive { return !current.enabled }
+                    return current.enabled && current.limit == targetLimit
+                }()
+                if !force && matches {
+                    lastKnownPowerUIState = current
+                    bclmEnforced = true
+                    return
+                }
+                do {
+                    if wantActive {
+                        try powerUI.setLimit(targetLimit)
+                    } else {
+                        try powerUI.disable()
+                    }
+                    let readback = try powerUI.getLimit()
+                    lastKnownPowerUIState = readback
+                    lastAppliedBclm = wantActive ? targetLimit : 100
+                    let verified = (!wantActive && !readback.enabled) || (wantActive && readback.enabled && readback.limit == targetLimit)
+                    if verified {
+                        bclmEnforced = true
+                        lastHardwareVerifiedAt = Date()
+                        lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                        DaemonLogger.info("Applied & verified PowerUI limit: enabled=\(readback.enabled), limit=\(readback.limit)% [reason=\(reason)]")
+                    } else {
+                        bclmEnforced = false
+                        let msg = "PowerUI limit readback mismatch: desired \(wantActive ? "\(targetLimit)%" : "disabled"), got enabled=\(readback.enabled) limit=\(readback.limit)%"
+                        hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                        DaemonLogger.warn("\(msg) [\(reason)]")
+                    }
+                } catch {
+                    bclmEnforced = false
+                    let msg = "Failed applying PowerUI native limit: \(error.localizedDescription)"
+                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                    DaemonLogger.error("\(msg) [\(reason)]")
+                }
+
+            case .unsupported:
+                bclmEnforced = false
+                let msg = "No writable SMC or PowerUI charge-control backend found on this Mac."
+                hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+            }
+        }
+
+        applyChargeControl(force: forceReapply, allowPowerUIFallback: true)
+
+        // Helper to downgrade adapter cutoff capability and immediately re-evaluate safe manual fallback in the same cycle.
+        func fallbackFromCH0J(to downgradedCapability: CH0JCapability, observedState: CH0JHardwareState) {
+            ch0jCapability = downgradedCapability
+            ch0jHardwareState = observedState
+            decision = controller.evaluate(
+                telemetry: telemetry,
+                config: config,
+                state: runtimeState,
+                ch0jCapability: ch0jCapability,
+                backend: chargeControlBackend,
+                isSleeping: isSleeping,
+                now: evalNow,
+                calendar: .current,
+                applySavings: false
+            )
+            if decision.updatedConfig != config {
+                config = decision.updatedConfig.clamped()
+                bumpRevisionLocked()
+                scheduleSaveConfigLocked()
+            }
+            runtimeState = decision.updatedState
+            applyChargeControl(force: false, allowPowerUIFallback: true)
+        }
+
+        // Apply adapter cutoff only when supported and changed; verify activation with readback. If macOS denies write
         // or readback disagrees, immediately downgrade capability and recompute the safe manual fallback.
+        let cutoffKey = adapterCutoffKey ?? (chargeControlBackend == .intelBCLM ? .ch0j : nil)
+        let cutoffName = cutoffKey?.rawValue ?? "CH0J"
         let currentCh0jBool: Bool = {
             if telemetry.smcCh0jFresh, let raw = telemetry.smcCh0j { return raw != 0 }
             if ch0jHardwareState == .active { return true }
@@ -1082,8 +1343,8 @@ final class DaemonService: @unchecked Sendable {
             return false
         }()
 
-        let desiredCh0j = (!isSleeping && powerWatcherReady && ch0jCapability == .supported) ? decision.targetCh0j : false
-        if desiredCh0j {
+        let desiredCh0j = (!isSleeping && powerWatcherReady && ch0jCapability == .supported && cutoffKey != nil) ? decision.targetCh0j : false
+        if desiredCh0j, let activeCutoffKey = cutoffKey {
             if forceReapply || !currentCh0jBool || ch0jHardwareState != .active {
                 let wasPreviouslyActive = (ch0jHardwareState == .active || currentCh0jBool)
                 var writeSucceeded = false
@@ -1100,24 +1361,24 @@ final class DaemonService: @unchecked Sendable {
                             telemetry.smcCh0jFresh = true
                         }
                     } else {
-                        let clearMsg = "Failed verifying SMC CH0J=0 after \(label)"
+                        let clearMsg = "Failed verifying SMC \(cutoffName)=0 after \(label)"
                         hardwareError = hardwareError.map { "\($0); \(clearMsg)" } ?? clearMsg
                     }
                 }
 
                 do {
-                    try smc.writeCH0J(true)
+                    try smc.writeAdapterCutoff(true, key: activeCutoffKey)
                     writeSucceeded = true
-                    let readback = try smc.readCH0J()
-                    if readback != 0 {
+                    let readback = try smc.readAdapterCutoff(key: activeCutoffKey)
+                    if readback {
                         ch0jHardwareState = .active
                         ch0jPendingRecovery = false
-                        lastKnownCh0j = Int(readback)
-                        telemetry.smcCh0j = Int(readback)
+                        lastKnownCh0j = 1
+                        telemetry.smcCh0j = 1
                         telemetry.smcCh0jFresh = true
-                        DaemonLogger.info("Applied & verified SMC CH0J=\(readback) [reason=\(reason), mode=\(decision.mode.rawValue)]")
+                        DaemonLogger.info("Applied & verified SMC \(cutoffName)=1 [reason=\(reason), mode=\(decision.mode.rawValue)]")
                     } else {
-                        let msg = "SMC CH0J activation readback mismatch: wrote 1, read back 0; falling back to manual discharge"
+                        let msg = "SMC \(cutoffName) activation readback mismatch: wrote 1, read back 0; falling back to manual discharge"
                         DaemonLogger.warn("\(msg) [\(reason)]")
                         ch0jPendingRecovery = false
                         lastKnownCh0j = 0
@@ -1127,17 +1388,14 @@ final class DaemonService: @unchecked Sendable {
                     }
                 } catch let smcErr as SMCError {
                     if case .keyNotFound = smcErr, !writeSucceeded, !wasPreviouslyActive {
-                        DaemonLogger.warn("SMC CH0J key not present; downgrading capability to notPresent")
+                        DaemonLogger.warn("SMC \(cutoffName) key not present; downgrading capability to notPresent")
                         fallbackFromCH0J(to: .notPresent, observedState: .inactive)
                     } else if case .notPrivileged = smcErr, !writeSucceeded, !wasPreviouslyActive {
-                        DaemonLogger.warn("SMC CH0J write denied by macOS; downgrading capability to restrictedByOS")
+                        DaemonLogger.warn("SMC \(cutoffName) write denied by macOS; downgrading capability to restrictedByOS")
                         fallbackFromCH0J(to: .restrictedByOS, observedState: ch0jHardwareState == .inactive ? .inactive : .unknown)
                     } else {
-                        // Either writeCH0J(true) succeeded before readback failed, CH0J was already active,
-                        // or the SMC write returned an ambiguous error: immediately attempt verified clear
-                        // and keep retrying on future ticks until confirmed 0 or notPresent.
                         let label = writeSucceeded ? "ambiguousActivation" : (wasPreviouslyActive ? "activeWriteFailure" : "ambiguousWriteError")
-                        let msg = "SMC CH0J activation failed with uncertain state (\(smcErr.localizedDescription)); attempting immediate safety clear"
+                        let msg = "SMC \(cutoffName) activation failed with uncertain state (\(smcErr.localizedDescription)); attempting immediate safety clear"
                         hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
                         DaemonLogger.error("\(msg) [\(reason)]")
                         recoverIfActiveOrAmbiguous(label: label, forceAmbiguous: true)
@@ -1145,7 +1403,7 @@ final class DaemonService: @unchecked Sendable {
                         fallbackFromCH0J(to: targetCap, observedState: ch0jHardwareState)
                     }
                 } catch {
-                    let msg = "Failed enabling/verifying SMC CH0J: \(error.localizedDescription)"
+                    let msg = "Failed enabling/verifying SMC \(cutoffName): \(error.localizedDescription)"
                     hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
                     DaemonLogger.error("\(msg) [\(reason)]")
                     recoverIfActiveOrAmbiguous(
@@ -1166,7 +1424,7 @@ final class DaemonService: @unchecked Sendable {
                         telemetry.smcCh0jFresh = true
                     }
                 } else {
-                    let msg = "Failed verifying SMC CH0J=0"
+                    let msg = "Failed verifying SMC \(cutoffName)=0"
                     hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
                 }
             }
@@ -1208,9 +1466,15 @@ final class DaemonService: @unchecked Sendable {
         return hardwareError
     }
 
-    /// Clears CH0J=0 with bounded retries and mandatory readback verification.
-    /// Returns `true` ONLY when CH0J is not present, verified `0` via readback, or OS-restricted while not observed active.
+    /// Clears the active adapter cutoff key (`CH0J`/`CH0I`/`CHIE`) with bounded retries and readback verification.
+    /// Returns `true` ONLY when not present, verified `0` via readback, or OS-restricted while not observed active.
     private func clearCH0JLocked(reason: String) -> Bool {
+        guard let activeKey = adapterCutoffKey ?? (chargeControlBackend == .intelBCLM ? .ch0j : nil) else {
+            ch0jHardwareState = .inactive
+            ch0jPendingRecovery = false
+            return true
+        }
+        let keyName = activeKey.rawValue
         if ch0jCapability == .notPresent || (ch0jCapability == .restrictedByOS && ch0jHardwareState == .inactive && !ch0jPendingRecovery) {
             ch0jHardwareState = .inactive
             ch0jPendingRecovery = false
@@ -1220,15 +1484,15 @@ final class DaemonService: @unchecked Sendable {
         var needsWrite = (ch0jHardwareState == .active || ch0jPendingRecovery)
         if !needsWrite {
             do {
-                let raw = try smc.readCH0J()
-                if raw == 0 {
+                let active = try smc.readAdapterCutoff(key: activeKey)
+                if !active {
                     ch0jHardwareState = .inactive
                     ch0jPendingRecovery = false
                     lastKnownCh0j = 0
                     return true
                 }
                 ch0jHardwareState = .active
-                lastKnownCh0j = Int(raw)
+                lastKnownCh0j = 1
                 needsWrite = true
             } catch SMCError.keyNotFound {
                 ch0jCapability = .notPresent
@@ -1238,16 +1502,16 @@ final class DaemonService: @unchecked Sendable {
                 return true
             } catch SMCError.notPrivileged {
                 if ch0jHardwareState == .unknown && ch0jCapability == .restrictedByOS {
-                    DaemonLogger.warn("SMC CH0J read restricted by macOS while state unknown [\(reason)]; attempting clear probe")
+                    DaemonLogger.warn("SMC \(keyName) read restricted by macOS while state unknown [\(reason)]; attempting clear probe")
                     needsWrite = true
                 } else {
-                    DaemonLogger.warn("SMC CH0J read restricted by macOS [\(reason)]; downgrading to restrictedByOS")
+                    DaemonLogger.warn("SMC \(keyName) read restricted by macOS [\(reason)]; downgrading to restrictedByOS")
                     ch0jCapability = .restrictedByOS
                     needsWrite = true
                 }
             } catch {
                 // Unknown hardware state: do NOT assume 0 — attempt bounded clear + readback.
-                DaemonLogger.warn("SMC CH0J pre-clear read failed [\(reason)]: \(error.localizedDescription); attempting clear")
+                DaemonLogger.warn("SMC \(keyName) pre-clear read failed [\(reason)]: \(error.localizedDescription); attempting clear")
                 needsWrite = true
             }
         }
@@ -1257,18 +1521,18 @@ final class DaemonService: @unchecked Sendable {
         let wasObservedActive = (ch0jHardwareState == .active || ch0jPendingRecovery)
         for attempt in 1...2 {
             do {
-                try smc.writeCH0J(false)
-                let verify = try smc.readCH0J()
-                if verify == 0 {
-                    DaemonLogger.info("Cleared & verified SMC CH0J=0 [reason=\(reason)]")
+                try smc.writeAdapterCutoff(false, key: activeKey)
+                let stillActive = try smc.readAdapterCutoff(key: activeKey)
+                if !stillActive {
+                    DaemonLogger.info("Cleared & verified SMC \(keyName)=0 [reason=\(reason)]")
                     ch0jHardwareState = .inactive
                     ch0jPendingRecovery = false
                     lastKnownCh0j = 0
                     return true
                 }
                 ch0jHardwareState = .active
-                lastKnownCh0j = Int(verify)
-                DaemonLogger.warn("SMC CH0J readback still \(verify) after clear attempt \(attempt) [\(reason)]")
+                lastKnownCh0j = 1
+                DaemonLogger.warn("SMC \(keyName) readback still active after clear attempt \(attempt) [\(reason)]")
             } catch SMCError.keyNotFound {
                 ch0jCapability = .notPresent
                 ch0jHardwareState = .inactive
@@ -1276,15 +1540,14 @@ final class DaemonService: @unchecked Sendable {
                 lastKnownCh0j = nil
                 return true
             } catch SMCError.notPrivileged where !wasObservedActive {
-                DaemonLogger.warn("SMC CH0J clear restricted by macOS while not observed active [\(reason)]; leaving state unknown")
+                DaemonLogger.warn("SMC \(keyName) clear restricted by macOS while not observed active [\(reason)]; leaving state unknown")
                 ch0jCapability = .restrictedByOS
                 ch0jHardwareState = .unknown
                 return true
             } catch {
-                DaemonLogger.error("Failed clearing/verifying SMC CH0J=0 attempt \(attempt) [\(reason)]: \(error.localizedDescription)")
+                DaemonLogger.error("Failed clearing/verifying SMC \(keyName)=0 attempt \(attempt) [\(reason)]: \(error.localizedDescription)")
             }
         }
-        // Retain active/unknown state when hardware readback could not confirm 0
         if !wasObservedActive {
             ch0jHardwareState = .unknown
         }
@@ -1471,15 +1734,21 @@ final class DaemonService: @unchecked Sendable {
     private func buildStatusLocked(uptimeSec: Int) -> DaemonStatus {
         let decision = lastDecision
         let mode = decision?.mode ?? (config.enabled ? .holdingOnAC : .disabled)
-        let targetBclm = Int(decision?.targetBclm ?? config.effectiveHardwareLimitForTarget)
+        let targetBclm = Int(decision?.targetBclm ?? (chargeControlBackend.usesHardwareOffset ? config.effectiveHardwareLimitForTarget : UInt8(config.chargeLimitUI)))
         let statusNote = decision?.statusNote ?? ""
+        var telemetry = lastTelemetry
+        if !chargeControlBackend.isIntelBCLM {
+            telemetry.smcChargingInhibited = lastKnownChargingInhibited
+            telemetry.smcFirmwareUpper = lastKnownFirmwareLimit.map { Int($0.upper) }
+            telemetry.smcFirmwareLower = lastKnownFirmwareLimit.map { Int($0.lower) }
+        }
 
         return DaemonStatus(
             daemonVersion: VoltGuardPaths.version,
             daemonPid: pid,
             uptimeSeconds: uptimeSec,
             configRevision: configRevision,
-            telemetry: lastTelemetry,
+            telemetry: telemetry,
             config: config,
             mode: mode,
             targetBclm: targetBclm,
@@ -1497,7 +1766,11 @@ final class DaemonService: @unchecked Sendable {
             lastFiredScheduleOccurrences: runtimeState.lastFiredScheduleOccurrences,
             estimatedCyclesSaved: runtimeState.estimatedCyclesSaved,
             protectedHoursOnAC: runtimeState.protectedHoursOnAC,
-            savingsTrackingSince: runtimeState.savingsTrackingSince
+            savingsTrackingSince: runtimeState.savingsTrackingSince,
+            chargeControlBackend: chargeControlBackend,
+            adapterCutoffKey: adapterCutoffKey,
+            chargingInhibited: lastKnownChargingInhibited ?? false,
+            supportedNativeLimits: supportedNativeLimits
         )
     }
 

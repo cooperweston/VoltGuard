@@ -42,10 +42,15 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 ARCH="$(uname -m)"
-if [[ "${ARCH}" != "x86_64" ]]; then
-    echo "Warning: Detected architecture '${ARCH}'. VoltGuard is built for Intel Macs (x86_64) using the BCLM SMC key." >&2
-    echo "         For Apple Silicon Macs, see mhaeuser/Battery-Toolkit instead." >&2
+if [[ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" == 1 ]]; then
+    ARCH=arm64
+fi
+if [[ "${ARCH}" != "x86_64" && "${ARCH}" != "arm64" ]]; then
+    echo "Error: Unsupported architecture '${ARCH}'. VoltGuard supports x86_64 and arm64 macOS." >&2
     exit 1
+fi
+if [[ "${ARCH}" == "arm64" ]]; then
+    echo "Note: Apple Silicon support is experimental. See docs/apple-silicon-testing.md for compatibility checks."
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/voltguard-install.XXXXXX")"
@@ -138,20 +143,23 @@ function run(argv) {
   var tag = String(rel.tag_name || "").trim();
   if (!tag) { return ""; }
   var ver = tag.replace(/^[vV]/, "");
-  var expectedTar = "VoltGuard-" + ver + "-x86_64.tar.gz";
+  var expectedUniv = "VoltGuard-" + ver + "-universal.tar.gz";
+  var expectedArch = "VoltGuard-" + ver + "-" + argv[1] + ".tar.gz";
   var assets = Array.isArray(rel.assets) ? rel.assets : [];
+  var tarName = "";
   var tarUrl = "";
   var sumUrl = "";
   for (var i = 0; i < assets.length; i++) {
     var a = assets[i] || {};
     var url = typeof a.browser_download_url === "string" ? a.browser_download_url : "";
     if (url.indexOf("https://") !== 0) { continue; }
-    if (a.name === expectedTar && !tarUrl) { tarUrl = url; }
+    if (a.name === expectedUniv) { tarName = expectedUniv; tarUrl = url; }
+    else if (a.name === expectedArch && !tarUrl) { tarName = expectedArch; tarUrl = url; }
     if (a.name === "SHA256SUMS.txt" && !sumUrl) { sumUrl = url; }
   }
-  return expectedTar + "\n" + tarUrl + "\n" + sumUrl;
+  return tarName + "\n" + tarUrl + "\n" + sumUrl;
 }
-' "${release_json}" 2>/dev/null)"; then
+' "${release_json}" "${ARCH}" 2>/dev/null)"; then
         echo "Error: Failed to parse GitHub Releases API JSON response." >&2
         exit 1
     fi

@@ -140,6 +140,11 @@ final class HeaderDisplayModel: ObservableObject {
         var estimatedMinutesToLimit: Int? = nil
         var systemTimeRemainingMin: Int? = nil
         var ch0jCapability: CH0JCapability = .unknown
+        var chargeControlBackend: ChargeControlBackend = .intelBCLM
+        var adapterCutoffKey: AdapterCutoffKey? = nil
+        var chargingInhibited: Bool = false
+        var firmwareLower: Int? = nil
+        var firmwareUpper: Int? = nil
         var cellDeltaMv: Int = 0
         var cellCount: Int = 0
         var localFallbackSoc: Int? = nil
@@ -197,6 +202,11 @@ final class HeaderDisplayModel: ObservableObject {
                 : nil
             next.systemTimeRemainingMin = t.timeRemainingMin
             next.ch0jCapability = status.ch0jCapability
+            next.chargeControlBackend = status.chargeControlBackend
+            next.adapterCutoffKey = status.adapterCutoffKey
+            next.chargingInhibited = status.chargingInhibited
+            next.firmwareLower = t.smcFirmwareLower
+            next.firmwareUpper = t.smcFirmwareUpper
             next.cellDeltaMv = t.cellDeltaMv
             next.cellCount = t.cellVoltagesMv.count
         }
@@ -214,6 +224,9 @@ final class ConfigDisplayModel: ObservableObject {
     @Published var config: VoltGuardConfig = VoltGuardConfig()
     @Published var mode: OperatingMode = .holdingOnAC
     @Published var ch0jCapability: CH0JCapability = .unknown
+    @Published var chargeControlBackend: ChargeControlBackend = .intelBCLM
+    @Published var adapterCutoffKey: AdapterCutoffKey? = nil
+    @Published var supportedNativeLimits: [Int] = []
     @Published var sailingHolding: Bool = false
     @Published var heatPaused: Bool = false
     @Published var uiSoc: Int = 0
@@ -254,6 +267,9 @@ final class ConfigDisplayModel: ObservableObject {
         if config != status.config { config = status.config }
         if mode != status.mode { mode = status.mode }
         if ch0jCapability != status.ch0jCapability { ch0jCapability = status.ch0jCapability }
+        if chargeControlBackend != status.chargeControlBackend { chargeControlBackend = status.chargeControlBackend }
+        if adapterCutoffKey != status.adapterCutoffKey { adapterCutoffKey = status.adapterCutoffKey }
+        if supportedNativeLimits != status.supportedNativeLimits { supportedNativeLimits = status.supportedNativeLimits }
         if sailingHolding != status.sailingHolding { sailingHolding = status.sailingHolding }
         if heatPaused != status.heatPaused { heatPaused = status.heatPaused }
         if uiSoc != status.telemetry.uiSoc { uiSoc = status.telemetry.uiSoc }
@@ -288,6 +304,9 @@ final class TelemetryDisplayModel: ObservableObject {
         var heatProtectionEnabled: Bool = true
         var heatMaxTempC: Double = 40.0
         var ch0jCapability: CH0JCapability = .unknown
+        var chargeControlBackend: ChargeControlBackend = .intelBCLM
+        var adapterCutoffKey: AdapterCutoffKey? = nil
+        var supportedNativeLimits: [Int] = []
         var targetBclm: Int? = nil
         var lastAppliedBclm: Int? = nil
         var lastHardwareError: String? = nil
@@ -322,6 +341,9 @@ final class TelemetryDisplayModel: ObservableObject {
             next.heatProtectionEnabled = status.config.heatProtectionEnabled
             next.heatMaxTempC = status.config.heatProtectionMaxTempC
             next.ch0jCapability = status.ch0jCapability
+            next.chargeControlBackend = status.chargeControlBackend
+            next.adapterCutoffKey = status.adapterCutoffKey
+            next.supportedNativeLimits = status.supportedNativeLimits
             next.targetBclm = status.targetBclm
             next.lastAppliedBclm = status.lastAppliedBclm
             next.lastHardwareError = status.lastHardwareError

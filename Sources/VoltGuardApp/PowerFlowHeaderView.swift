@@ -251,7 +251,7 @@ struct PowerFlowHeaderView: View {
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Text("Raw \(VoltGuardFormatters.percent(s.rawSoc))")
-                        Text("BCLM \(s.liveBclm.map(String.init) ?? "--")")
+                        backendBadgeText
                     }
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(VoltGuardColors.secondaryText)
@@ -272,6 +272,26 @@ struct PowerFlowHeaderView: View {
                     .monospacedDigit()
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var backendBadgeText: some View {
+        switch s.chargeControlBackend {
+        case .intelBCLM:
+            Text("BCLM \(s.liveBclm.map(String.init) ?? "--")")
+        case .appleSiliconFirmware:
+            if let lo = s.firmwareLower, let hi = s.firmwareUpper {
+                Text("FW \(lo)–\(hi)%")
+            } else {
+                Text("FW --")
+            }
+        case .appleSiliconCHTE, .appleSiliconCH0B:
+            Text("\(s.chargeControlBackend.shortBadgeLabel) \(s.chargingInhibited ? "Hold" : "On")")
+        case .appleSiliconPowerUI:
+            Text("Native \(s.chargeLimitUI)%")
+        case .unsupported:
+            Text("Read-Only")
         }
     }
 

@@ -85,9 +85,9 @@ struct ControlsTabView: View {
                         set: { viewModel.toggleSailing(enabled: $0) }
                     )
                 )
-                .disabled(!model.isConnected || !cfg.enabled)
+                .disabled(!model.isConnected || !cfg.enabled || !model.chargeControlBackend.supportsSailingWindow)
 
-                if cfg.sailingModeEnabled {
+                if cfg.sailingModeEnabled && model.chargeControlBackend.supportsSailingWindow {
                     LabeledContent("Resume charging at") {
                         Stepper(
                             "\(lowerBound)%",
@@ -117,7 +117,11 @@ struct ControlsTabView: View {
             } header: {
                 Text("Charge Window")
             } footer: {
-                Text("Allows the battery to drift naturally across the configured window on wall power instead of repeatedly micro-charging.")
+                if model.chargeControlBackend.supportsSailingWindow {
+                    Text("Allows the battery to drift naturally across the configured window on wall power instead of repeatedly micro-charging.")
+                } else {
+                    Text("Charge Window is unavailable when using \(model.chargeControlBackend.displayName), which manages a single upper limit.")
+                }
             }
 
             Section {
@@ -202,7 +206,7 @@ struct ControlsTabView: View {
             } header: {
                 Text("Power & Sleep")
             } footer: {
-                Text("Keeps your Mac awake while Top Up, Discharge, or Calibration is actively running on power. Forced AC cutoff (CH0J) is always cleared before sleep for hardware safety.")
+                Text("Keeps your Mac awake while Top Up, Discharge, or Calibration is actively running on power. Forced AC cutoff is always cleared before sleep for hardware safety.")
             }
         }
         .formStyle(.grouped)

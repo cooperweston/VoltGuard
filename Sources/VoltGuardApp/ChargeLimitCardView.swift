@@ -164,6 +164,11 @@ struct ChargeLimitCardView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if model.chargeControlBackend == .appleSiliconPowerUI && !model.supportedNativeLimits.isEmpty {
+                Text("Using macOS native charge limiting (supported targets: \(model.supportedNativeLimits.map { "\($0)%" }.joined(separator: ", "))). Values snap to the nearest supported target.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             // Guided Forced / Manual Discharge Assistant
@@ -243,9 +248,10 @@ struct ChargeLimitCardView: View {
                     }
 
                     if manualOnly {
+                        let keyName = model.adapterCutoffKey?.rawValue ?? "AC cutoff"
                         Text(isNotPresent
                              ? "Automatic power cutoff is unavailable on this Mac. After starting, unplug your adapter until the battery reaches \(dischargeTarget)%."
-                             : "macOS restricts automatic power cutoff (CH0J) on this Mac. After starting, unplug your adapter until the battery reaches \(dischargeTarget)%.")
+                             : "macOS restricts automatic power cutoff (\(keyName)) on this Mac. After starting, unplug your adapter until the battery reaches \(dischargeTarget)%.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

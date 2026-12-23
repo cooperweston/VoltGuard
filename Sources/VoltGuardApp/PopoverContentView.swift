@@ -112,9 +112,10 @@ struct PopoverContentView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Download") {
-                            viewModel.openUpdateDownload()
+                        Button(configModel.installingUpdate ? "Updating…" : "Update Now") {
+                            viewModel.installUpdate()
                         }
+                        .disabled(configModel.installingUpdate)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         Button {

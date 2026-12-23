@@ -33,11 +33,6 @@ public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
         self.isUpdateAvailable = isUpdateAvailable
     }
 
-    /// Release page URL opened by the UI so users see verified install/update instructions
-    /// instead of downloading an unsigned `.pkg` that Gatekeeper blocks under default settings.
-    public var preferredDownloadURL: URL {
-        releaseURL
-    }
 }
 
 public enum UpdateCheckError: Error, LocalizedError, Sendable {

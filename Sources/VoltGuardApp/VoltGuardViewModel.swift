@@ -240,6 +240,7 @@ final class ConfigDisplayModel: ObservableObject {
     @Published var isEditingLimitSlider: Bool = false
     @Published var pendingLimitCommit: Int? = nil
     @Published var lastFiredScheduleOccurrences: [String: String] = [:]
+    @Published var installingUpdate = false
     @Published var availableUpdate: ReleaseUpdateInfo? = nil
     @Published var isCheckingForUpdates: Bool = false
     @Published var lastUpdateCheckMessage: String? = nil
@@ -568,9 +569,20 @@ final class VoltGuardViewModel {
         }
     }
 
-    func openUpdateDownload() {
-        guard let url = configModel.availableUpdate?.preferredDownloadURL else { return }
-        NSWorkspace.shared.open(url)
+    func installUpdate() {
+        guard let update = configModel.availableUpdate, !configModel.installingUpdate else { return }
+        configModel.installingUpdate = true
+        Task {
+            defer { configModel.installingUpdate = false }
+            do {
+                try await UpdateInstaller.install(update)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "VoltGuard could not update"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
     }
 
     func dismissUpdateBanner() {

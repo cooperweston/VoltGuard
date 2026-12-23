@@ -3,6 +3,7 @@ name: Release
 on:
   pull_request:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
@@ -16,7 +17,41 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      revision: ${{ steps.release.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - id: release
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            mode=check
+            if [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
+              mode=branch
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            fi
+            revision="$(python3 scripts/prepare-release.py "$BASE" "$mode" "$GITHUB_HEAD_REF")"
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            tag="$(python3 scripts/prepare-release.py "$BEFORE" main)"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: prepare
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || needs.prepare.outputs.tag != ''
     strategy:
       matrix:
         include:
@@ -35,6 +70,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.revision || needs.prepare.outputs.tag || github.sha }}
 
       - name: Resolve and validate release version
         id: version
@@ -139,8 +175,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -161,6 +197,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag || github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |

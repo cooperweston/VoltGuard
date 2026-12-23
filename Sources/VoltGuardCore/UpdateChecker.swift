@@ -265,12 +265,23 @@ public enum UpdateChecker {
         let latestVersion = normalizeVersion(decoded.tagName)
         let normalizedCurrent = normalizeVersion(currentVersion)
 
-        let tarballURL = decoded.assets
-            .first(where: { $0.name.hasSuffix("-x86_64.tar.gz") })
-            .flatMap { URL(string: $0.browserDownloadURL) }
-        let pkgURL = decoded.assets
-            .first(where: { $0.name.hasSuffix("-x86_64.pkg") })
-            .flatMap { URL(string: $0.browserDownloadURL) }
+        let currentArch: String = {
+            #if arch(arm64)
+            return "arm64"
+            #else
+            return "x86_64"
+            #endif
+        }()
+        let tarballURL = (
+            decoded.assets.first(where: { $0.name.hasSuffix("-universal.tar.gz") })
+                ?? decoded.assets.first(where: { $0.name.hasSuffix("-\(currentArch).tar.gz") })
+        ).flatMap { URL(string: $0.browserDownloadURL) }
+        let installer = currentArch == "arm64" ? "VoltGuard-Apple-Silicon.pkg" : "VoltGuard-Intel.pkg"
+        let pkgURL = (
+            decoded.assets.first(where: { $0.name == installer }) ??
+            decoded.assets.first(where: { $0.name.hasSuffix("-universal.pkg") })
+                ?? decoded.assets.first(where: { $0.name.hasSuffix("-\(currentArch).pkg") })
+        ).flatMap { URL(string: $0.browserDownloadURL) }
         let checksumsURL = decoded.assets
             .first(where: { $0.name == "SHA256SUMS.txt" })
             .flatMap { URL(string: $0.browserDownloadURL) }

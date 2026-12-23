@@ -8,7 +8,7 @@ public enum VoltGuardPaths {
     public static let configPath = "/Library/Application Support/VoltGuard/config.json"
     public static let runtimeStatePath = "/Library/Application Support/VoltGuard/runtime-state.json"
     public static let daemonLogPath = "/var/log/voltguardd.log"
-    public static let version = "1.2.0"
+    public static let version = "1.3.0"
 }
 
 public enum CH0JCapability: String, Codable, Sendable, Equatable {
@@ -16,6 +16,63 @@ public enum CH0JCapability: String, Codable, Sendable, Equatable {
     case supported
     case restrictedByOS
     case notPresent
+}
+
+public enum ChargeControlBackend: String, Codable, Sendable, Equatable {
+    case intelBCLM
+    case appleSiliconFirmware
+    case appleSiliconCHTE
+    case appleSiliconCH0B
+    case appleSiliconPowerUI
+    case unsupported
+
+    public var isIntelBCLM: Bool {
+        self == .intelBCLM
+    }
+
+    public var usesHardwareOffset: Bool {
+        self == .intelBCLM
+    }
+
+    public var usesSoftwareChargingSwitch: Bool {
+        self == .appleSiliconCHTE || self == .appleSiliconCH0B
+    }
+
+    public var enforcesDuringSleep: Bool {
+        self == .intelBCLM || self == .appleSiliconFirmware || self == .appleSiliconPowerUI
+    }
+
+    public var supportsSailingWindow: Bool {
+        self != .appleSiliconPowerUI && self != .unsupported
+    }
+
+    public var displayName: String {
+        switch self {
+        case .intelBCLM: return "Intel SMC (BCLM)"
+        case .appleSiliconFirmware: return "Apple Silicon Firmware (bfF0/bfD0/bfE0)"
+        case .appleSiliconCHTE: return "Apple Silicon SMC (CHTE)"
+        case .appleSiliconCH0B: return "Apple Silicon SMC (CH0B/CH0C)"
+        case .appleSiliconPowerUI: return "macOS Native (PowerUI)"
+        case .unsupported: return "Unsupported (Read-Only)"
+        }
+    }
+
+    public var shortBadgeLabel: String {
+        switch self {
+        case .intelBCLM: return "BCLM"
+        case .appleSiliconFirmware: return "FW"
+        case .appleSiliconCHTE: return "CHTE"
+        case .appleSiliconCH0B: return "CH0B"
+        case .appleSiliconPowerUI: return "Native"
+        case .unsupported: return "Read-Only"
+        }
+    }
+}
+
+public enum AdapterCutoffKey: String, Codable, Sendable, Equatable {
+    case ch0j = "CH0J"
+    case ch0i = "CH0I"
+    case chie = "CHIE"
 }
 
 public enum CalibrationPhase: String, Codable, Sendable, Equatable {
@@ -495,6 +552,9 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
     public var smcCh0j: Int?
     public var smcBclmFresh: Bool
     public var smcCh0jFresh: Bool
+    public var smcChargingInhibited: Bool?
+    public var smcFirmwareUpper: Int?
+    public var smcFirmwareLower: Int?
 
     public init(
         timestamp: Date = Date(),
@@ -532,7 +592,10 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         smcBclm: Int? = nil,
         smcCh0j: Int? = nil,
         smcBclmFresh: Bool = false,
-        smcCh0jFresh: Bool = false
+        smcCh0jFresh: Bool = false,
+        smcChargingInhibited: Bool? = nil,
+        smcFirmwareUpper: Int? = nil,
+        smcFirmwareLower: Int? = nil
     ) {
         self.timestamp = timestamp
         self.isSampleValid = isSampleValid
@@ -571,6 +634,9 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         self.smcCh0j = smcCh0j
         self.smcBclmFresh = smcBclmFresh
         self.smcCh0jFresh = smcCh0jFresh
+        self.smcChargingInhibited = smcChargingInhibited
+        self.smcFirmwareUpper = smcFirmwareUpper
+        self.smcFirmwareLower = smcFirmwareLower
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -582,6 +648,7 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         case cellVoltagesMv, cellDeltaMv, cellSourceIsSMC, temperatureC, hasTemperatureReading, temperatureIsFresh, thermistorTempsC
         case externalConnected, isCharging, fullyCharged, timeRemainingMin, smcBclm, smcCh0j
         case smcBclmFresh, smcCh0jFresh
+        case smcChargingInhibited, smcFirmwareUpper, smcFirmwareLower
     }
 
     public init(from decoder: Decoder) throws {
@@ -626,6 +693,9 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         self.smcCh0j = try c.decodeIfPresent(Int.self, forKey: .smcCh0j)
         self.smcBclmFresh = try c.decodeIfPresent(Bool.self, forKey: .smcBclmFresh) ?? false
         self.smcCh0jFresh = try c.decodeIfPresent(Bool.self, forKey: .smcCh0jFresh) ?? false
+        self.smcChargingInhibited = try c.decodeIfPresent(Bool.self, forKey: .smcChargingInhibited)
+        self.smcFirmwareUpper = try c.decodeIfPresent(Int.self, forKey: .smcFirmwareUpper)
+        self.smcFirmwareLower = try c.decodeIfPresent(Int.self, forKey: .smcFirmwareLower)
     }
 }
 
@@ -653,6 +723,10 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
     public var estimatedCyclesSaved: Double
     public var protectedHoursOnAC: Double
     public var savingsTrackingSince: Date?
+    public var chargeControlBackend: ChargeControlBackend
+    public var adapterCutoffKey: AdapterCutoffKey?
+    public var chargingInhibited: Bool
+    public var supportedNativeLimits: [Int]
 
     public init(
         daemonVersion: String = VoltGuardPaths.version,
@@ -677,7 +751,11 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         lastFiredScheduleOccurrences: [String: String] = [:],
         estimatedCyclesSaved: Double = 0,
         protectedHoursOnAC: Double = 0,
-        savingsTrackingSince: Date? = nil
+        savingsTrackingSince: Date? = nil,
+        chargeControlBackend: ChargeControlBackend = .intelBCLM,
+        adapterCutoffKey: AdapterCutoffKey? = nil,
+        chargingInhibited: Bool = false,
+        supportedNativeLimits: [Int] = []
     ) {
         self.daemonVersion = daemonVersion
         self.daemonPid = daemonPid
@@ -702,6 +780,10 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.estimatedCyclesSaved = estimatedCyclesSaved
         self.protectedHoursOnAC = protectedHoursOnAC
         self.savingsTrackingSince = savingsTrackingSince
+        self.chargeControlBackend = chargeControlBackend
+        self.adapterCutoffKey = adapterCutoffKey
+        self.chargingInhibited = chargingInhibited
+        self.supportedNativeLimits = supportedNativeLimits
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -710,6 +792,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         case sailingHolding, heatPaused, ch0jCapability, ch0jActive, statusNote
         case lastCalibrationOutcome, lastCalibrationEndedAt, lastFiredScheduleOccurrences
         case estimatedCyclesSaved, protectedHoursOnAC, savingsTrackingSince
+        case chargeControlBackend, adapterCutoffKey, chargingInhibited, supportedNativeLimits
     }
 
     public init(from decoder: Decoder) throws {
@@ -737,5 +820,9 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.estimatedCyclesSaved = try c.decodeIfPresent(Double.self, forKey: .estimatedCyclesSaved) ?? 0
         self.protectedHoursOnAC = try c.decodeIfPresent(Double.self, forKey: .protectedHoursOnAC) ?? 0
         self.savingsTrackingSince = try c.decodeIfPresent(Date.self, forKey: .savingsTrackingSince)
+        self.chargeControlBackend = try c.decodeIfPresent(ChargeControlBackend.self, forKey: .chargeControlBackend) ?? .intelBCLM
+        self.adapterCutoffKey = try c.decodeIfPresent(AdapterCutoffKey.self, forKey: .adapterCutoffKey)
+        self.chargingInhibited = try c.decodeIfPresent(Bool.self, forKey: .chargingInhibited) ?? false
+        self.supportedNativeLimits = try c.decodeIfPresent([Int].self, forKey: .supportedNativeLimits) ?? []
     }
 }

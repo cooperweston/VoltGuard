@@ -731,11 +731,21 @@ private struct PopoverInlineDiagnosticsWrapper: View {
                         .foregroundStyle(.secondary)
 
                     diagLine("Raw charge", "\(s.rawSoc)%")
-                    diagLine(
-                        "SMC BCLM",
-                        s.liveBclm.map { "\($0) (target \(s.targetBclm))" } ?? "Unavailable (target \(s.targetBclm))"
-                    )
-                    diagLine("CH0J cutoff", s.ch0jCapability.displayLabel)
+                    diagLine("Backend", s.chargeControlBackend.shortBadgeLabel)
+                    if s.chargeControlBackend.isIntelBCLM {
+                        diagLine(
+                            "SMC BCLM",
+                            s.liveBclm.map { "\($0) (target \(s.targetBclm))" } ?? "Unavailable (target \(s.targetBclm))"
+                        )
+                    } else if s.chargeControlBackend == .appleSiliconFirmware {
+                        let fwDesc = (s.firmwareLower != nil && s.firmwareUpper != nil)
+                            ? "\(s.firmwareLower!)%–\(s.firmwareUpper!)%"
+                            : "Unavailable"
+                        diagLine("Firmware limit", fwDesc)
+                    } else if s.chargeControlBackend.usesSoftwareChargingSwitch {
+                        diagLine("\(s.chargeControlBackend.shortBadgeLabel) switch", s.chargingInhibited ? "Inhibited (Hold)" : "Allowed (Charge)")
+                    }
+                    diagLine("\(s.adapterCutoffKey?.rawValue ?? "AC cutoff") cutoff", s.ch0jCapability.displayLabel)
                     diagLine(
                         "Power",
                         "Adapter \(VoltGuardFormatters.watts(s.adapterPowerWatts))  Sys \(VoltGuardFormatters.watts(s.systemPowerWatts))  Batt \(VoltGuardFormatters.watts(s.batteryPowerWatts, signed: true))"

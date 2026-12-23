@@ -6,6 +6,7 @@ OUTPUT_DIR="dist"
 SKIP_BUILD=false
 BIN_DIR=""
 ALLOW_VERSION_MISMATCH=false
+TARGET_ARCH="$(uname -m)"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -15,6 +16,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --output-dir)
             OUTPUT_DIR="${2:-}"
+            shift 2
+            ;;
+        --arch)
+            TARGET_ARCH="${2:-}"
             shift 2
             ;;
         --skip-build)
@@ -30,7 +35,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --help|-h)
-            echo "Usage: $0 [--version <ver>] [--output-dir <dir>] [--skip-build] [--bin-dir <dir>] [--allow-version-mismatch]"
+            echo "Usage: $0 [--version <ver>] [--arch <x86_64|arm64|universal>] [--output-dir <dir>] [--skip-build] [--bin-dir <dir>] [--allow-version-mismatch]"
             exit 0
             ;;
         *)
@@ -39,6 +44,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${TARGET_ARCH}" != "x86_64" && "${TARGET_ARCH}" != "arm64" && "${TARGET_ARCH}" != "universal" ]]; then
+    echo "Error: Unsupported --arch '${TARGET_ARCH}' (expected x86_64, arm64, or universal)." >&2
+    exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -66,13 +76,46 @@ fi
 
 BUILD_NUMBER="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo 1)"
 
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/voltguard-release.XXXXXX")"
+cleanup() {
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+HOST_ARCH="$(uname -m)"
+
 if [[ "${SKIP_BUILD}" == false ]]; then
-    echo "==> Building VoltGuard x86_64 release binaries..."
-    (cd "${REPO_ROOT}" && swift build -c release --arch x86_64)
+    if [[ "${TARGET_ARCH}" == "universal" ]]; then
+        echo "==> Building VoltGuard universal (x86_64 + arm64) release binaries..."
+        (cd "${REPO_ROOT}" && swift build -c release --arch x86_64)
+        (cd "${REPO_ROOT}" && swift build -c release --arch arm64)
+        X86_BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --arch x86_64 --show-bin-path)"
+        ARM_BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --arch arm64 --show-bin-path)"
+        BIN_DIR="${WORK_DIR}/universal-bin"
+        mkdir -p "${BIN_DIR}"
+        for bin in voltguardd voltguard VoltGuardApp; do
+            lipo -create -output "${BIN_DIR}/${bin}" "${X86_BIN_DIR}/${bin}" "${ARM_BIN_DIR}/${bin}"
+            chmod 0755 "${BIN_DIR}/${bin}"
+        done
+    else
+        echo "==> Building VoltGuard ${TARGET_ARCH} release binaries..."
+        (cd "${REPO_ROOT}" && swift build -c release --arch "${TARGET_ARCH}")
+    fi
 fi
 
 if [[ -z "${BIN_DIR}" ]]; then
-    BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --arch x86_64 --show-bin-path)"
+    if [[ "${TARGET_ARCH}" == "universal" ]]; then
+        X86_BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --arch x86_64 --show-bin-path)"
+        ARM_BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --arch arm64 --show-bin-path)"
+        BIN_DIR="${WORK_DIR}/universal-bin"
+        mkdir -p "${BIN_DIR}"
+        for bin in voltguardd voltguard VoltGuardApp; do
+            lipo -create -output "${BIN_DIR}/${bin}" "${X86_BIN_DIR}/${bin}" "${ARM_BIN_DIR}/${bin}"
+            chmod 0755 "${BIN_DIR}/${bin}"
+        done
+    else
+        BIN_DIR="$(cd "${REPO_ROOT}" && swift build -c release --arch "${TARGET_ARCH}" --show-bin-path)"
+    fi
 fi
 
 for bin in voltguardd voltguard VoltGuardApp; do
@@ -81,22 +124,33 @@ for bin in voltguardd voltguard VoltGuardApp; do
         exit 1
     fi
     ARCHS="$(lipo -archs "${BIN_DIR}/${bin}")"
-    if [[ " ${ARCHS} " != *" x86_64 "* ]]; then
-        echo "Error: Binary ${bin} does not contain x86_64 slice (found: ${ARCHS})." >&2
-        exit 1
+    if [[ "${TARGET_ARCH}" == "universal" ]]; then
+        if [[ " ${ARCHS} " != *" x86_64 "* || " ${ARCHS} " != *" arm64 "* ]]; then
+            echo "Error: Binary ${bin} does not contain both x86_64 and arm64 slices (found: ${ARCHS})." >&2
+            exit 1
+        fi
+    else
+        if [[ " ${ARCHS} " != *" ${TARGET_ARCH} "* ]]; then
+            echo "Error: Binary ${bin} does not contain ${TARGET_ARCH} slice (found: ${ARCHS})." >&2
+            exit 1
+        fi
     fi
 done
 
 if [[ "${ALLOW_VERSION_MISMATCH}" == false ]]; then
-    DAEMON_REPORTED_VER="$("${BIN_DIR}/voltguardd" --version | awk '{print $2}')"
-    CLI_REPORTED_VER="$("${BIN_DIR}/voltguard" --version | awk '{print $2}')"
-    if [[ "${DAEMON_REPORTED_VER}" != "${VERSION}" ]]; then
-        echo "Error: Compiled voltguardd reports version '${DAEMON_REPORTED_VER}', expected '${VERSION}'." >&2
-        exit 1
-    fi
-    if [[ "${CLI_REPORTED_VER}" != "${VERSION}" ]]; then
-        echo "Error: Compiled voltguard CLI reports version '${CLI_REPORTED_VER}', expected '${VERSION}'." >&2
-        exit 1
+    if [[ "${TARGET_ARCH}" == "universal" || "${TARGET_ARCH}" == "${HOST_ARCH}" ]]; then
+        DAEMON_REPORTED_VER="$("${BIN_DIR}/voltguardd" --version | awk '{print $2}')"
+        CLI_REPORTED_VER="$("${BIN_DIR}/voltguard" --version | awk '{print $2}')"
+        if [[ "${DAEMON_REPORTED_VER}" != "${VERSION}" ]]; then
+            echo "Error: Compiled voltguardd reports version '${DAEMON_REPORTED_VER}', expected '${VERSION}'." >&2
+            exit 1
+        fi
+        if [[ "${CLI_REPORTED_VER}" != "${VERSION}" ]]; then
+            echo "Error: Compiled voltguard CLI reports version '${CLI_REPORTED_VER}', expected '${VERSION}'." >&2
+            exit 1
+        fi
+    else
+        echo "==> Skipping binary --version execution check (cross-built ${TARGET_ARCH} on ${HOST_ARCH} host)."
     fi
 fi
 
@@ -105,13 +159,7 @@ if [[ "${OUTPUT_DIR}" != /* ]]; then
 fi
 mkdir -p "${OUTPUT_DIR}"
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/voltguard-release.XXXXXX")"
-cleanup() {
-    rm -rf "${WORK_DIR}"
-}
-trap cleanup EXIT
-
-echo "==> Packaging VoltGuard v${VERSION} (build ${BUILD_NUMBER}) for x86_64..."
+echo "==> Packaging VoltGuard v${VERSION} (build ${BUILD_NUMBER}) for ${TARGET_ARCH}..."
 
 # 1. Assemble VoltGuard.app bundle
 APP_BUNDLE="${WORK_DIR}/VoltGuard.app"
@@ -186,7 +234,7 @@ else
 fi
 
 # 2. Build .tar.gz archive
-TAR_STAGE="${WORK_DIR}/tarball/VoltGuard-${VERSION}-x86_64"
+TAR_STAGE="${WORK_DIR}/tarball/VoltGuard-${VERSION}-${TARGET_ARCH}"
 mkdir -p "${TAR_STAGE}/bin"
 install -m 0755 "${BIN_DIR}/voltguardd" "${TAR_STAGE}/bin/voltguardd"
 install -m 0755 "${BIN_DIR}/voltguard" "${TAR_STAGE}/bin/voltguard"
@@ -195,9 +243,9 @@ install -m 0755 "${REPO_ROOT}/scripts/uninstall.sh" "${TAR_STAGE}/uninstall.sh"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${TAR_STAGE}/LICENSE"
 install -m 0644 "${REPO_ROOT}/README.md" "${TAR_STAGE}/README.md"
 
-TAR_NAME="VoltGuard-${VERSION}-x86_64.tar.gz"
+TAR_NAME="VoltGuard-${VERSION}-${TARGET_ARCH}.tar.gz"
 echo "==> Creating ${TAR_NAME}..."
-COPYFILE_DISABLE=1 tar -czf "${OUTPUT_DIR}/${TAR_NAME}" -C "${WORK_DIR}/tarball" "VoltGuard-${VERSION}-x86_64"
+COPYFILE_DISABLE=1 tar -czf "${OUTPUT_DIR}/${TAR_NAME}" -C "${WORK_DIR}/tarball" "VoltGuard-${VERSION}-${TARGET_ARCH}"
 
 # 3. Build .pkg installer
 PKG_ROOT="${WORK_DIR}/pkg-root"
@@ -343,7 +391,15 @@ pkgbuild --analyze --root "${PKG_ROOT}" "${COMPONENT_PLIST}" >/dev/null
 /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "${COMPONENT_PLIST}"
 
 COMPONENT_PKG="${WORK_DIR}/VoltGuard-component.pkg"
-PKG_NAME="VoltGuard-${VERSION}-x86_64.pkg"
+case "${TARGET_ARCH}" in
+    arm64) PKG_NAME="VoltGuard-Apple-Silicon.pkg" ;;
+    x86_64) PKG_NAME="VoltGuard-Intel.pkg" ;;
+    universal) PKG_NAME="VoltGuard-${VERSION}-universal.pkg" ;;
+esac
+DIST_ARCHS="${TARGET_ARCH}"
+if [[ "${TARGET_ARCH}" == "universal" ]]; then
+    DIST_ARCHS="x86_64,arm64"
+fi
 
 echo "==> Building ${PKG_NAME}..."
 pkgbuild \
@@ -363,7 +419,7 @@ cat > "${DISTRIBUTION_XML}" <<EOF
     <title>VoltGuard ${VERSION}</title>
     <organization>com.voltguard</organization>
     <domains enable_localSystem="true"/>
-    <options customize="never" require-scripts="true" hostArchitectures="x86_64"/>
+    <options customize="never" require-scripts="true" hostArchitectures="${DIST_ARCHS}"/>
     <volume-check>
         <allowed-os-versions>
             <os-version min="14.0"/>

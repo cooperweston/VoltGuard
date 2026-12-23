@@ -100,6 +100,10 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
 public struct ControllerDecision: Sendable, Equatable {
     public var targetBclm: UInt8
     public var targetCh0j: Bool
+    public var targetChargingEnabled: Bool
+    public var targetFirmwareActive: Bool
+    public var targetFirmwareUpper: UInt8
+    public var targetFirmwareLower: UInt8
     public var mode: OperatingMode
     public var statusNote: String
     public var updatedConfig: VoltGuardConfig
@@ -109,6 +113,10 @@ public struct ControllerDecision: Sendable, Equatable {
     public init(
         targetBclm: UInt8,
         targetCh0j: Bool,
+        targetChargingEnabled: Bool = true,
+        targetFirmwareActive: Bool = false,
+        targetFirmwareUpper: UInt8 = 100,
+        targetFirmwareLower: UInt8 = 95,
         mode: OperatingMode,
         statusNote: String,
         updatedConfig: VoltGuardConfig,
@@ -117,6 +125,10 @@ public struct ControllerDecision: Sendable, Equatable {
     ) {
         self.targetBclm = targetBclm
         self.targetCh0j = targetCh0j
+        self.targetChargingEnabled = targetChargingEnabled
+        self.targetFirmwareActive = targetFirmwareActive
+        self.targetFirmwareUpper = targetFirmwareUpper
+        self.targetFirmwareLower = targetFirmwareLower
         self.mode = mode
         self.statusNote = statusNote
         self.updatedConfig = updatedConfig
@@ -127,6 +139,13 @@ public struct ControllerDecision: Sendable, Equatable {
 
 public struct BatteryController: Sendable {
     public init() {}
+
+    @inline(__always)
+    private static func firmwareWindow(upper: Int, lower: Int? = nil) -> (upper: UInt8, lower: UInt8) {
+        let u = max(11, min(100, upper))
+        let l = max(10, min(u - 1, lower ?? (u - 5)))
+        return (UInt8(u), UInt8(l))
+    }
 
     @inline(__always)
     public func inhibitBclm(for soc: Int) -> UInt8 {
@@ -144,6 +163,7 @@ public struct BatteryController: Sendable {
         config: VoltGuardConfig,
         state: ControllerRuntimeState,
         ch0jCapability: CH0JCapability,
+        backend: ChargeControlBackend = .intelBCLM,
         isSleeping: Bool = false,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -154,6 +174,7 @@ public struct BatteryController: Sendable {
             config: config,
             state: state,
             ch0jCapability: ch0jCapability,
+            backend: backend,
             isSleeping: isSleeping,
             now: now,
             calendar: calendar
@@ -204,7 +225,7 @@ public struct BatteryController: Sendable {
             && cfg.enabled
             && !cfg.topUpActive
             && !cfg.calibration.isActive
-            && decision.targetBclm < 100
+            && (decision.targetBclm < 100 || !decision.targetChargingEnabled || decision.targetFirmwareActive)
 
         let currentHourlyRate: Double
         if protectedActive && telemetry.externalConnected && telemetry.uiSoc < 98 {
@@ -264,12 +285,14 @@ public struct BatteryController: Sendable {
         config: VoltGuardConfig,
         state: ControllerRuntimeState,
         ch0jCapability: CH0JCapability,
+        backend: ChargeControlBackend = .intelBCLM,
         isSleeping: Bool = false,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> ControllerDecision {
         var updatedConfig = config.clamped()
         var updatedState = state
+        let effectiveOffset = backend.usesHardwareOffset ? updatedConfig.hardwareOffset : 0
 
         // Step 0: Schedules (always advance lastScheduleEvaluationAt when awake so re-enabling later never fires retroactively)
         if !isSleeping {
@@ -317,37 +340,71 @@ public struct BatteryController: Sendable {
         if !telemetry.isSampleValid || !telemetry.hasSocReading {
             let safeBclm: UInt8
             let mode: OperatingMode
+            var chargingEnabled = true
+            var fwActive = false
+            var fwUpper: UInt8 = 100
+            var fwLower: UInt8 = 95
             if updatedState.heatPaused {
                 safeBclm = updatedState.lastAppliedInhibitoryBclm
                     ?? inhibitBclm(for: updatedState.pausedBaselineSoc ?? 10)
+                chargingEnabled = false
+                let w = Self.firmwareWindow(upper: Int(safeBclm))
+                fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 mode = .heatProtected
             } else if updatedConfig.pauseChargingActive {
                 safeBclm = updatedState.lastAppliedInhibitoryBclm
                     ?? inhibitBclm(for: updatedState.pausedBaselineSoc ?? 10)
+                chargingEnabled = false
+                let w = Self.firmwareWindow(upper: Int(safeBclm))
+                fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 mode = telemetry.externalConnected ? .pausedOnAC : .onBattery
             } else if updatedConfig.calibration.isActive {
                 switch updatedConfig.calibration.phase {
                 case .dischargingTo15, .holdingAt15:
                     safeBclm = updatedState.lastAppliedInhibitoryBclm ?? 10
+                    chargingEnabled = false
+                    fwActive = true; fwUpper = 15; fwLower = 10
                 default:
                     safeBclm = 100
+                    chargingEnabled = true
+                    fwActive = false
                 }
                 mode = .calibrating
             } else if updatedConfig.topUpActive {
                 safeBclm = 100
+                chargingEnabled = true
+                fwActive = false
                 mode = telemetry.externalConnected ? .topUp : .onBattery
-            } else if updatedConfig.sailingModeEnabled && updatedState.sailingHolding {
-                safeBclm = hardwareBclm(for: updatedConfig.sailingLowerBound(), offset: updatedConfig.hardwareOffset)
+            } else if updatedConfig.sailingModeEnabled && backend.supportsSailingWindow && updatedState.sailingHolding {
+                safeBclm = hardwareBclm(for: updatedConfig.sailingLowerBound(), offset: effectiveOffset)
+                chargingEnabled = false
+                let w = Self.firmwareWindow(upper: updatedConfig.chargeLimitUI, lower: updatedConfig.sailingLowerBound())
+                fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 mode = telemetry.externalConnected ? .sailing : .onBattery
             } else {
-                safeBclm = hardwareBclm(for: updatedConfig.chargeLimitUI, offset: updatedConfig.hardwareOffset)
+                safeBclm = hardwareBclm(for: updatedConfig.chargeLimitUI, offset: effectiveOffset)
+                chargingEnabled = true
+                if updatedConfig.chargeLimitUI < 100 {
+                    let w = Self.firmwareWindow(
+                        upper: updatedConfig.chargeLimitUI,
+                        lower: updatedConfig.sailingModeEnabled ? updatedConfig.sailingLowerBound() : (updatedConfig.chargeLimitUI - 1)
+                    )
+                    fwActive = true; fwUpper = w.upper; fwLower = w.lower
+                }
                 mode = telemetry.externalConnected ? .holdingOnAC : .onBattery
             }
+            let note = backend.isIntelBCLM
+                ? "Battery sensor unavailable — holding safe limit (\(safeBclm)%)."
+                : "Battery sensor unavailable — holding safe charging state."
             return ControllerDecision(
                 targetBclm: safeBclm,
                 targetCh0j: false,
+                targetChargingEnabled: chargingEnabled,
+                targetFirmwareActive: fwActive,
+                targetFirmwareUpper: fwUpper,
+                targetFirmwareLower: fwLower,
                 mode: mode,
-                statusNote: "Battery sensor unavailable — holding safe limit (\(safeBclm)%).",
+                statusNote: note,
                 updatedConfig: updatedConfig,
                 updatedState: updatedState,
                 preventSleep: false
@@ -372,52 +429,93 @@ public struct BatteryController: Sendable {
         if isSleeping {
             let safeBclm: UInt8
             let mode: OperatingMode
+            var chargingEnabled = true
+            var fwActive = false
+            var fwUpper: UInt8 = 100
+            var fwLower: UInt8 = 95
             if updatedState.heatPaused {
                 safeBclm = inhibitBclm(for: telemetry.uiSoc)
                 updatedState.lastAppliedInhibitoryBclm = safeBclm
+                chargingEnabled = false
+                let w = Self.firmwareWindow(upper: Int(safeBclm))
+                fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 mode = .heatProtected
             } else if updatedConfig.pauseChargingActive {
                 let baseline = updatedState.pausedBaselineSoc ?? telemetry.uiSoc
                 updatedState.pausedBaselineSoc = baseline
                 safeBclm = inhibitBclm(for: min(telemetry.uiSoc, baseline))
                 updatedState.lastAppliedInhibitoryBclm = safeBclm
+                chargingEnabled = false
+                let w = Self.firmwareWindow(upper: Int(safeBclm))
+                fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 mode = telemetry.externalConnected ? .pausedOnAC : .onBattery
             } else if updatedConfig.calibration.isActive {
                 switch updatedConfig.calibration.phase {
                 case .chargingTo100, .holdingAt100First, .rechargingTo100, .holdingAt100Final:
                     safeBclm = 100
+                    chargingEnabled = true
+                    fwActive = false
                 case .dischargingTo15, .holdingAt15:
                     safeBclm = inhibitBclm(for: telemetry.uiSoc)
                     updatedState.lastAppliedInhibitoryBclm = safeBclm
+                    chargingEnabled = false
+                    let w = Self.firmwareWindow(upper: max(15, telemetry.uiSoc))
+                    fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 case .idle:
-                    safeBclm = hardwareBclm(
-                        for: updatedConfig.chargeLimitUI,
-                        offset: updatedConfig.hardwareOffset
-                    )
+                    safeBclm = hardwareBclm(for: updatedConfig.chargeLimitUI, offset: effectiveOffset)
+                    if updatedConfig.chargeLimitUI < 100 {
+                        let w = Self.firmwareWindow(upper: updatedConfig.chargeLimitUI, lower: updatedConfig.chargeLimitUI - 1)
+                        fwActive = true; fwUpper = w.upper; fwLower = w.lower
+                        chargingEnabled = backend.usesSoftwareChargingSwitch && updatedConfig.enforceOnSleepWake ? false : (telemetry.uiSoc < updatedConfig.chargeLimitUI)
+                    }
                 }
                 mode = .calibrating
             } else if updatedConfig.topUpActive {
                 safeBclm = 100
+                chargingEnabled = true
+                fwActive = false
                 mode = .topUp
-            } else if updatedConfig.sailingModeEnabled && updatedState.sailingHolding {
-                safeBclm = hardwareBclm(
-                    for: updatedConfig.sailingLowerBound(),
-                    offset: updatedConfig.hardwareOffset
-                )
+            } else if updatedConfig.sailingModeEnabled && backend.supportsSailingWindow && updatedState.sailingHolding {
+                safeBclm = hardwareBclm(for: updatedConfig.sailingLowerBound(), offset: effectiveOffset)
+                chargingEnabled = false
+                let w = Self.firmwareWindow(upper: updatedConfig.chargeLimitUI, lower: updatedConfig.sailingLowerBound())
+                fwActive = true; fwUpper = w.upper; fwLower = w.lower
                 mode = telemetry.externalConnected ? .sailing : .onBattery
             } else {
-                safeBclm = hardwareBclm(
-                    for: updatedConfig.chargeLimitUI,
-                    offset: updatedConfig.hardwareOffset
-                )
+                safeBclm = hardwareBclm(for: updatedConfig.chargeLimitUI, offset: effectiveOffset)
+                if updatedConfig.chargeLimitUI < 100 {
+                    let w = Self.firmwareWindow(
+                        upper: updatedConfig.chargeLimitUI,
+                        lower: updatedConfig.sailingModeEnabled ? updatedConfig.sailingLowerBound() : (updatedConfig.chargeLimitUI - 1)
+                    )
+                    fwActive = true; fwUpper = w.upper; fwLower = w.lower
+                    // Binary SMC charging switches (CH0B/CH0C/CHTE) cannot stop at a percentage while asleep,
+                    // so inhibit charging pre-sleep when enforcing a limit < 100%.
+                    chargingEnabled = (backend.usesSoftwareChargingSwitch && updatedConfig.enforceOnSleepWake)
+                        ? false
+                        : (telemetry.uiSoc < updatedConfig.chargeLimitUI)
+                }
                 mode = telemetry.externalConnected ? .holdingOnAC : .onBattery
+            }
+
+            let sleepNote: String
+            if backend.isIntelBCLM {
+                sleepNote = "System sleeping; CH0J disabled and BCLM set to \(safeBclm)%."
+            } else if !chargingEnabled && backend.usesSoftwareChargingSwitch {
+                sleepNote = "System sleeping; charging disabled for safety (limit \(updatedConfig.chargeLimitUI)%)."
+            } else {
+                sleepNote = "System sleeping; holding limit \(updatedConfig.chargeLimitUI)%."
             }
 
             return ControllerDecision(
                 targetBclm: safeBclm,
                 targetCh0j: false,
+                targetChargingEnabled: chargingEnabled,
+                targetFirmwareActive: fwActive,
+                targetFirmwareUpper: fwUpper,
+                targetFirmwareLower: fwLower,
                 mode: mode,
-                statusNote: "System sleeping; CH0J disabled and BCLM set to \(safeBclm)%.",
+                statusNote: sleepNote,
                 updatedConfig: updatedConfig,
                 updatedState: updatedState,
                 preventSleep: false
@@ -428,6 +526,7 @@ public struct BatteryController: Sendable {
         if updatedState.heatPaused {
             let inhibit = inhibitBclm(for: telemetry.uiSoc)
             updatedState.lastAppliedInhibitoryBclm = inhibit
+            let w = Self.firmwareWindow(upper: Int(inhibit))
             let tempStr = telemetry.hasTemperatureReading && telemetry.temperatureC > 0
                 ? "\(Self.formatOneDecimal(telemetry.temperatureC))°C"
                 : "sensor unavailable"
@@ -435,6 +534,10 @@ public struct BatteryController: Sendable {
             return ControllerDecision(
                 targetBclm: inhibit,
                 targetCh0j: false,
+                targetChargingEnabled: false,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: w.upper,
+                targetFirmwareLower: w.lower,
                 mode: .heatProtected,
                 statusNote: "Battery temp \(tempStr) — charging paused until <= \(resumeStr)°C.",
                 updatedConfig: updatedConfig,
@@ -460,6 +563,7 @@ public struct BatteryController: Sendable {
         // Step 5: Forced Discharge
         if let rawTarget = updatedConfig.dischargeTargetUI {
             let safeTarget = max(VoltGuardConfig.Limits.dischargeTargetRange.lowerBound, rawTarget)
+            let fw = Self.firmwareWindow(upper: safeTarget)
             if telemetry.uiSoc <= safeTarget {
                 updatedConfig.dischargeTargetUI = nil
                 // Fall through to holding at normal limit with CH0J off
@@ -467,19 +571,24 @@ public struct BatteryController: Sendable {
                 return ControllerDecision(
                     targetBclm: inhibitBclm(for: safeTarget),
                     targetCh0j: true,
+                    targetChargingEnabled: false,
+                    targetFirmwareActive: true,
+                    targetFirmwareUpper: fw.upper,
+                    targetFirmwareLower: fw.lower,
                     mode: .discharging,
-                    statusNote: "Discharging via AC cutoff (CH0J) toward \(safeTarget)% (currently \(telemetry.uiSoc)%).",
+                    statusNote: "Discharging via AC cutoff toward \(safeTarget)% (currently \(telemetry.uiSoc)%).",
                     updatedConfig: updatedConfig,
                     updatedState: updatedState,
                     preventSleep: updatedConfig.preventSleepDuringActiveOps
                 )
             } else if !telemetry.externalConnected {
                 return ControllerDecision(
-                    targetBclm: hardwareBclm(
-                        for: updatedConfig.chargeLimitUI,
-                        offset: updatedConfig.hardwareOffset
-                    ),
+                    targetBclm: hardwareBclm(for: updatedConfig.chargeLimitUI, offset: effectiveOffset),
                     targetCh0j: false,
+                    targetChargingEnabled: false,
+                    targetFirmwareActive: true,
+                    targetFirmwareUpper: fw.upper,
+                    targetFirmwareLower: fw.lower,
                     mode: .discharging,
                     statusNote: "Discharging on battery toward \(safeTarget)%",
                     updatedConfig: updatedConfig,
@@ -490,10 +599,14 @@ public struct BatteryController: Sendable {
                 return ControllerDecision(
                     targetBclm: inhibitBclm(for: telemetry.uiSoc),
                     targetCh0j: false,
+                    targetChargingEnabled: false,
+                    targetFirmwareActive: true,
+                    targetFirmwareUpper: fw.upper,
+                    targetFirmwareLower: fw.lower,
                     mode: .dischargingManualNeeded,
                     statusNote: ch0jCapability == .notPresent
                         ? "Automatic AC cutoff unavailable; unplug charger until \(safeTarget)%"
-                        : "macOS blocks AC cutoff (CH0J); unplug charger until \(safeTarget)%",
+                        : "macOS blocks AC cutoff; unplug charger until \(safeTarget)%",
                     updatedConfig: updatedConfig,
                     updatedState: updatedState,
                     preventSleep: false
@@ -536,6 +649,10 @@ public struct BatteryController: Sendable {
                     return ControllerDecision(
                         targetBclm: 100,
                         targetCh0j: false,
+                        targetChargingEnabled: true,
+                        targetFirmwareActive: false,
+                        targetFirmwareUpper: 100,
+                        targetFirmwareLower: 95,
                         mode: .topUp,
                         statusNote: note,
                         updatedConfig: updatedConfig,
@@ -553,6 +670,7 @@ public struct BatteryController: Sendable {
             let baseline = updatedState.pausedBaselineSoc ?? telemetry.uiSoc
             updatedState.pausedBaselineSoc = baseline
             let bclm = inhibitBclm(for: min(telemetry.uiSoc, baseline))
+            let fw = Self.firmwareWindow(upper: Int(bclm))
             updatedState.lastAppliedInhibitoryBclm = bclm
             let mode: OperatingMode = telemetry.externalConnected ? .pausedOnAC : .onBattery
             let note = telemetry.externalConnected
@@ -561,6 +679,10 @@ public struct BatteryController: Sendable {
             return ControllerDecision(
                 targetBclm: bclm,
                 targetCh0j: false,
+                targetChargingEnabled: false,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: fw.upper,
+                targetFirmwareLower: fw.lower,
                 mode: mode,
                 statusNote: note,
                 updatedConfig: updatedConfig,
@@ -575,15 +697,37 @@ public struct BatteryController: Sendable {
         let upper = updatedConfig.chargeLimitUI
         let lower = updatedConfig.sailingLowerBound(for: upper)
 
-        if updatedConfig.sailingModeEnabled && upper < 100 && lower < upper {
+        if upper >= 100 {
+            updatedState.sailingHolding = false
+            let mode: OperatingMode = !telemetry.externalConnected
+                ? .onBattery
+                : (telemetry.isCharging ? .charging : .holdingOnAC)
+            let note = normalStatusNote(mode: mode, upper: upper, bclm: 100, uiSoc: telemetry.uiSoc, backend: backend)
+            return ControllerDecision(
+                targetBclm: 100,
+                targetCh0j: false,
+                targetChargingEnabled: true,
+                targetFirmwareActive: false,
+                targetFirmwareUpper: 100,
+                targetFirmwareLower: 95,
+                mode: mode,
+                statusNote: note,
+                updatedConfig: updatedConfig,
+                updatedState: updatedState,
+                preventSleep: false
+            )
+        }
+
+        if updatedConfig.sailingModeEnabled && backend.supportsSailingWindow && lower < upper {
             if telemetry.uiSoc >= upper {
                 updatedState.sailingHolding = true
             } else if telemetry.uiSoc <= lower {
                 updatedState.sailingHolding = false
             }
 
+            let fw = Self.firmwareWindow(upper: upper, lower: lower)
             if updatedState.sailingHolding {
-                let bclm = hardwareBclm(for: lower, offset: updatedConfig.hardwareOffset)
+                let bclm = hardwareBclm(for: lower, offset: effectiveOffset)
                 let mode: OperatingMode = telemetry.externalConnected ? .sailing : .onBattery
                 let note = Self.makeSailingNote(
                     external: telemetry.externalConnected,
@@ -594,6 +738,10 @@ public struct BatteryController: Sendable {
                 return ControllerDecision(
                     targetBclm: bclm,
                     targetCh0j: false,
+                    targetChargingEnabled: false,
+                    targetFirmwareActive: true,
+                    targetFirmwareUpper: fw.upper,
+                    targetFirmwareLower: fw.lower,
                     mode: mode,
                     statusNote: note,
                     updatedConfig: updatedConfig,
@@ -601,14 +749,18 @@ public struct BatteryController: Sendable {
                     preventSleep: false
                 )
             } else {
-                let bclm = hardwareBclm(for: upper, offset: updatedConfig.hardwareOffset)
+                let bclm = hardwareBclm(for: upper, offset: effectiveOffset)
                 let mode: OperatingMode = !telemetry.externalConnected
                     ? .onBattery
                     : (telemetry.isCharging ? .charging : .holdingOnAC)
-                let note = normalStatusNote(mode: mode, upper: upper, bclm: bclm, uiSoc: telemetry.uiSoc)
+                let note = normalStatusNote(mode: mode, upper: upper, bclm: bclm, uiSoc: telemetry.uiSoc, backend: backend)
                 return ControllerDecision(
                     targetBclm: bclm,
                     targetCh0j: false,
+                    targetChargingEnabled: true,
+                    targetFirmwareActive: true,
+                    targetFirmwareUpper: fw.upper,
+                    targetFirmwareLower: fw.lower,
                     mode: mode,
                     statusNote: note,
                     updatedConfig: updatedConfig,
@@ -618,14 +770,19 @@ public struct BatteryController: Sendable {
             }
         } else {
             updatedState.sailingHolding = false
-            let bclm = hardwareBclm(for: upper, offset: updatedConfig.hardwareOffset)
+            let bclm = hardwareBclm(for: upper, offset: effectiveOffset)
+            let fw = Self.firmwareWindow(upper: upper, lower: upper - 1)
             let mode: OperatingMode = !telemetry.externalConnected
                 ? .onBattery
                 : (telemetry.isCharging ? .charging : .holdingOnAC)
-            let note = normalStatusNote(mode: mode, upper: upper, bclm: bclm, uiSoc: telemetry.uiSoc)
+            let note = normalStatusNote(mode: mode, upper: upper, bclm: bclm, uiSoc: telemetry.uiSoc, backend: backend)
             return ControllerDecision(
                 targetBclm: bclm,
                 targetCh0j: false,
+                targetChargingEnabled: telemetry.uiSoc < upper,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: fw.upper,
+                targetFirmwareLower: fw.lower,
                 mode: mode,
                 statusNote: note,
                 updatedConfig: updatedConfig,
@@ -1111,9 +1268,14 @@ public struct BatteryController: Sendable {
                 config.calibration = cal
                 let inhibit = inhibitBclm(for: telemetry.uiSoc)
                 state.lastAppliedInhibitoryBclm = inhibit
+                let fw = Self.firmwareWindow(upper: max(15, telemetry.uiSoc))
                 return ControllerDecision(
                     targetBclm: inhibit,
                     targetCh0j: false,
+                    targetChargingEnabled: false,
+                    targetFirmwareActive: true,
+                    targetFirmwareUpper: fw.upper,
+                    targetFirmwareLower: fw.lower,
                     mode: .calibrating,
                     statusNote: "\(cal.phase.displayName) — reconnect power adapter (currently \(telemetry.uiSoc)%).",
                     updatedConfig: config,
@@ -1133,6 +1295,8 @@ public struct BatteryController: Sendable {
                 return ControllerDecision(
                     targetBclm: 100,
                     targetCh0j: false,
+                    targetChargingEnabled: true,
+                    targetFirmwareActive: false,
                     mode: .calibrating,
                     statusNote: "\(cal.phase.displayName) — currently \(telemetry.uiSoc)%.",
                     updatedConfig: config,
@@ -1144,9 +1308,14 @@ public struct BatteryController: Sendable {
             let remaining = remainingLabel(elapsed: cal.holdAccumulatedSeconds, duration: cal.holdDurationSeconds)
             let inhibit = inhibitBclm(for: telemetry.uiSoc)
             state.lastAppliedInhibitoryBclm = inhibit
+            let fw = Self.firmwareWindow(upper: max(15, telemetry.uiSoc))
             return ControllerDecision(
                 targetBclm: inhibit,
                 targetCh0j: false,
+                targetChargingEnabled: false,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: fw.upper,
+                targetFirmwareLower: fw.lower,
                 mode: .calibrating,
                 statusNote: "\(cal.phase.displayName) — \(remaining) remaining.",
                 updatedConfig: config,
@@ -1265,9 +1434,14 @@ public struct BatteryController: Sendable {
             let note = telemetry.externalConnected
                 ? "\(cal.phase.displayName) — reached \(telemetry.uiSoc)%."
                 : "\(cal.phase.displayName) — reached \(telemetry.uiSoc)%; reconnect power adapter."
+            let fw = Self.firmwareWindow(upper: max(15, telemetry.uiSoc))
             return ControllerDecision(
                 targetBclm: inhibitBclm(for: telemetry.uiSoc),
                 targetCh0j: false,
+                targetChargingEnabled: false,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: fw.upper,
+                targetFirmwareLower: fw.lower,
                 mode: .calibrating,
                 statusNote: note,
                 updatedConfig: config,
@@ -1283,6 +1457,10 @@ public struct BatteryController: Sendable {
             return ControllerDecision(
                 targetBclm: 10,
                 targetCh0j: true,
+                targetChargingEnabled: false,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: 15,
+                targetFirmwareLower: 10,
                 mode: .calibrating,
                 statusNote: "\(cal.phase.displayName) via AC cutoff — currently \(telemetry.uiSoc)%.",
                 updatedConfig: config,
@@ -1298,6 +1476,10 @@ public struct BatteryController: Sendable {
             return ControllerDecision(
                 targetBclm: 10,
                 targetCh0j: false,
+                targetChargingEnabled: false,
+                targetFirmwareActive: true,
+                targetFirmwareUpper: 15,
+                targetFirmwareLower: 10,
                 mode: .calibrating,
                 statusNote: "\(cal.phase.displayName) — unplug charger until 15% (currently \(telemetry.uiSoc)%).",
                 updatedConfig: config,
@@ -1312,6 +1494,10 @@ public struct BatteryController: Sendable {
         return ControllerDecision(
             targetBclm: 10,
             targetCh0j: false,
+            targetChargingEnabled: false,
+            targetFirmwareActive: true,
+            targetFirmwareUpper: 15,
+            targetFirmwareLower: 10,
             mode: .calibrating,
             statusNote: "\(cal.phase.displayName) on battery — currently \(telemetry.uiSoc)%.",
             updatedConfig: config,
@@ -1330,7 +1516,13 @@ public struct BatteryController: Sendable {
     }
 
     @inline(__always)
-    private func normalStatusNote(mode: OperatingMode, upper: Int, bclm: UInt8, uiSoc: Int) -> String {
+    private func normalStatusNote(
+        mode: OperatingMode,
+        upper: Int,
+        bclm: UInt8,
+        uiSoc: Int,
+        backend: ChargeControlBackend
+    ) -> String {
         switch mode {
         case .onBattery:
             return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 72) { buf in
@@ -1343,27 +1535,33 @@ public struct BatteryController: Sendable {
                 return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
             }
         case .charging:
-            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 80) { buf in
-                var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
-                b.append("Charging toward ")
-                b.appendInt(upper)
-                b.append("% limit (BCLM ")
-                b.appendInt(Int(bclm))
-                b.append("%, currently ")
-                b.appendInt(uiSoc)
-                b.append("%).")
-                return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
+            if backend.isIntelBCLM {
+                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 80) { buf in
+                    var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
+                    b.append("Charging toward ")
+                    b.appendInt(upper)
+                    b.append("% limit (BCLM ")
+                    b.appendInt(Int(bclm))
+                    b.append("%, currently ")
+                    b.appendInt(uiSoc)
+                    b.append("%).")
+                    return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
+                }
             }
+            return "Charging toward \(upper)% limit (\(backend.shortBadgeLabel), currently \(uiSoc)%)."
         case .holdingOnAC:
-            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 72) { buf in
-                var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
-                b.append("Running on wall power at ")
-                b.appendInt(upper)
-                b.append("% limit (BCLM ")
-                b.appendInt(Int(bclm))
-                b.append("%).")
-                return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
+            if backend.isIntelBCLM {
+                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 72) { buf in
+                    var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
+                    b.append("Running on wall power at ")
+                    b.appendInt(upper)
+                    b.append("% limit (BCLM ")
+                    b.appendInt(Int(bclm))
+                    b.append("%).")
+                    return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
+                }
             }
+            return "Running on wall power at \(upper)% limit (\(backend.shortBadgeLabel))."
         default:
             return mode.displayTitle
         }

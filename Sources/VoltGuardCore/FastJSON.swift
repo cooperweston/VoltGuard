@@ -631,7 +631,21 @@ private struct FastJSONWriter {
             appendLiteral(",\"savingsTrackingSince\":")
             appendISO8601DateString(since)
         }
-        appendByte(0x7D)
+        appendLiteral(",\"chargeControlBackend\":")
+        appendString(s.chargeControlBackend.rawValue)
+        if let cutoffKey = s.adapterCutoffKey {
+            appendLiteral(",\"adapterCutoffKey\":")
+            appendString(cutoffKey.rawValue)
+        }
+        appendLiteral(",\"chargingInhibited\":")
+        appendBool(s.chargingInhibited)
+        appendLiteral(",\"supportedNativeLimits\":[")
+        let nativeLimits = s.supportedNativeLimits
+        for i in 0..<nativeLimits.count {
+            if i > 0 { appendByte(0x2C) }
+            appendInt(nativeLimits[i])
+        }
+        appendLiteral("]}")
     }
 
     mutating func writeTelemetry(_ t: BatteryTelemetry) {
@@ -724,6 +738,18 @@ private struct FastJSONWriter {
         appendBool(t.smcBclmFresh)
         appendLiteral(",\"smcCh0jFresh\":")
         appendBool(t.smcCh0jFresh)
+        if let inhibited = t.smcChargingInhibited {
+            appendLiteral(",\"smcChargingInhibited\":")
+            appendBool(inhibited)
+        }
+        if let fwUpper = t.smcFirmwareUpper {
+            appendLiteral(",\"smcFirmwareUpper\":")
+            appendInt(fwUpper)
+        }
+        if let fwLower = t.smcFirmwareLower {
+            appendLiteral(",\"smcFirmwareLower\":")
+            appendInt(fwLower)
+        }
         appendByte(0x7D)
     }
 
@@ -1518,6 +1544,10 @@ private struct FastJSONReader {
         var estimatedCyclesSaved: Double = 0
         var protectedHoursOnAC: Double = 0
         var savingsTrackingSince: Date? = nil
+        var chargeControlBackend: ChargeControlBackend = .intelBCLM
+        var adapterCutoffKey: AdapterCutoffKey? = nil
+        var chargingInhibited = false
+        var supportedNativeLimits: [Int] = []
 
         if !consume(0x7D) {
             while true {
@@ -1604,6 +1634,23 @@ private struct FastJSONReader {
                         guard let d = readISO8601Date() else { return nil }
                         lastCalibrationEndedAt = d
                     }
+                case 16 where sliceEquals(ks, kl, "adapterCutoffKey"):
+                    skipWS()
+                    if consumeNull() {
+                        adapterCutoffKey = nil
+                    } else {
+                        guard let (vs, vl) = readRawKeySlice(), let k = Self.matchAdapterCutoffKey(base, vs, vl) else { return nil }
+                        adapterCutoffKey = k
+                    }
+                case 17 where sliceEquals(ks, kl, "chargingInhibited"):
+                    guard let b = readBool() else { return nil }
+                    chargingInhibited = b
+                case 20 where sliceEquals(ks, kl, "chargeControlBackend"):
+                    guard let (vs, vl) = readRawKeySlice(), let be = Self.matchChargeControlBackend(base, vs, vl) else { return nil }
+                    chargeControlBackend = be
+                case 21 where sliceEquals(ks, kl, "supportedNativeLimits"):
+                    guard let arr = readIntArray() else { return nil }
+                    supportedNativeLimits = arr
                 case 28 where sliceEquals(ks, kl, "lastFiredScheduleOccurrences"):
                     guard let dict = readStringDict() else { return nil }
                     lastFiredScheduleOccurrences = dict
@@ -1640,8 +1687,36 @@ private struct FastJSONReader {
             lastFiredScheduleOccurrences: lastFiredScheduleOccurrences,
             estimatedCyclesSaved: estimatedCyclesSaved,
             protectedHoursOnAC: protectedHoursOnAC,
-            savingsTrackingSince: savingsTrackingSince
+            savingsTrackingSince: savingsTrackingSince,
+            chargeControlBackend: chargeControlBackend,
+            adapterCutoffKey: adapterCutoffKey,
+            chargingInhibited: chargingInhibited,
+            supportedNativeLimits: supportedNativeLimits
         )
+    }
+
+    @inline(__always)
+    private static func matchChargeControlBackend(_ base: UnsafePointer<UInt8>, _ s: Int, _ l: Int) -> ChargeControlBackend? {
+        let p = base.advanced(by: s)
+        switch l {
+        case 9 where bytesEqual(p, 9, "intelBCLM"): return .intelBCLM
+        case 11 where bytesEqual(p, 11, "unsupported"): return .unsupported
+        case 16 where bytesEqual(p, 16, "appleSiliconCHTE"): return .appleSiliconCHTE
+        case 16 where bytesEqual(p, 16, "appleSiliconCH0B"): return .appleSiliconCH0B
+        case 19 where bytesEqual(p, 19, "appleSiliconPowerUI"): return .appleSiliconPowerUI
+        case 20 where bytesEqual(p, 20, "appleSiliconFirmware"): return .appleSiliconFirmware
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    private static func matchAdapterCutoffKey(_ base: UnsafePointer<UInt8>, _ s: Int, _ l: Int) -> AdapterCutoffKey? {
+        let p = base.advanced(by: s)
+        guard l == 4 else { return nil }
+        if bytesEqual(p, 4, "CH0J") { return .ch0j }
+        if bytesEqual(p, 4, "CH0I") { return .ch0i }
+        if bytesEqual(p, 4, "CHIE") { return .chie }
+        return nil
     }
 
     @inline(__always)
@@ -1797,6 +1872,13 @@ private struct FastJSONReader {
                 guard let b = readBool() else { return nil }; t.externalConnected = b
             case 18 where sliceEquals(ks, kl, "currentCapacityMah"):
                 guard let v = readInt() else { return nil }; t.currentCapacityMah = v
+            case 20 where sliceEquals(ks, kl, "smcChargingInhibited"):
+                skipWS()
+                if consumeNull() { t.smcChargingInhibited = nil } else { guard let b = readBool() else { return nil }; t.smcChargingInhibited = b }
+            case 16 where sliceEquals(ks, kl, "smcFirmwareUpper"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; t.smcFirmwareUpper = r.value
+            case 16 where sliceEquals(ks, kl, "smcFirmwareLower"):
+                let r = readOptionalInt(); guard r.ok else { return nil }; t.smcFirmwareLower = r.value
             default:
                 guard skipValue() else { return nil }
             }

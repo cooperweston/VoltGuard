@@ -52,6 +52,7 @@ fi
 
 echo "==> VoltGuard Installer"
 echo "    Repo      : ${REPO_ROOT}"
+echo "    Arch      : $(uname -m)"
 echo "    User      : ${REAL_USER:-root (no desktop user detected)}"
 
 BIN_DIR="${REPO_ROOT}/.build/release"
@@ -94,7 +95,7 @@ if [[ -f "/Library/Application Support/VoltGuard/config.json" ]]; then
 fi
 
 APP_VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' "${REPO_ROOT}/Sources/VoltGuardCore/Models.swift" | head -n 1)"
-APP_VERSION="${APP_VERSION:-1.2.0}"
+APP_VERSION="${APP_VERSION:-1.3.0}"
 BUILD_NUMBER="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo 1)"
 
 ICON_SRC="${REPO_ROOT}/Resources/VoltGuard.icns"

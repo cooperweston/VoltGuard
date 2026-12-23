@@ -50,6 +50,8 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
     private var lastBatteryDataReadNs: UInt64 = 0
     private var cachedUiSoc: Int?
     private var cachedRawSoc: Int?
+    private var cachedRawMaxCapacityMah: Int?
+    private var cachedRawCurrentCapacityMah: Int?
     private var cachedBatteryDataSysPower: Double?
     private var cachedBatteryDataAdpPower: Double?
 
@@ -60,6 +62,9 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
     private nonisolated(unsafe) static let kAdapterDetails: CFString = "AdapterDetails" as CFString
     private nonisolated(unsafe) static let kDesignCapacity: CFString = "DesignCapacity" as CFString
     private nonisolated(unsafe) static let kDesignCycleCount9C: CFString = "DesignCycleCount9C" as CFString
+    private nonisolated(unsafe) static let kAppleRawCurrentCapacity: CFString = "AppleRawCurrentCapacity" as CFString
+    private nonisolated(unsafe) static let kAppleRawMaxCapacity: CFString = "AppleRawMaxCapacity" as CFString
+    private nonisolated(unsafe) static let kNominalChargeCapacity: CFString = "NominalChargeCapacity" as CFString
     private nonisolated(unsafe) static let kExternalConnected: CFString = "ExternalConnected" as CFString
     private nonisolated(unsafe) static let kIsCharging: CFString = "IsCharging" as CFString
     private nonisolated(unsafe) static let kFullyCharged: CFString = "FullyCharged" as CFString
@@ -83,6 +88,8 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
     private nonisolated(unsafe) static let kAdapterPower: CFString = "AdapterPower" as CFString
     private nonisolated(unsafe) static let kSystemLoad: CFString = "SystemLoad" as CFString
     private nonisolated(unsafe) static let kSystemPowerIn: CFString = "SystemPowerIn" as CFString
+    private nonisolated(unsafe) static let kSystemVoltageIn: CFString = "SystemVoltageIn" as CFString
+    private nonisolated(unsafe) static let kSystemCurrentIn: CFString = "SystemCurrentIn" as CFString
     private nonisolated(unsafe) static let kWatts: CFString = "Watts" as CFString
     private nonisolated(unsafe) static let kName: CFString = "Name" as CFString
     private nonisolated(unsafe) static let kDescription: CFString = "Description" as CFString
@@ -205,8 +212,14 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
                 : nil
         }
 
-        snap.currentCapacityMah = rawCurCap ?? 0
-        snap.maxCapacityMah = rawMaxCap ?? 0
+        let topAppleRawCur = Self.cfInt(Self.readProp(svc, Self.kAppleRawCurrentCapacity))
+        let topAppleRawMax = Self.cfInt(Self.readProp(svc, Self.kAppleRawMaxCapacity))
+        let topNominalCap = Self.cfInt(Self.readProp(svc, Self.kNominalChargeCapacity))
+        let bdAppleRawCur = Self.cfDictInt(batteryDict, Self.kAppleRawCurrentCapacity)
+        let bdAppleRawMax = Self.cfDictInt(batteryDict, Self.kAppleRawMaxCapacity)
+        let bdUiSoc = Self.cfDictInt(batteryDict, Self.kUISoc)
+        let bdRawSoc = Self.cfDictInt(batteryDict, Self.kStateOfCharge)
+
         snap.voltageMv = Self.cfDictInt(legacyDict, Self.kLegacyVoltage)
             ?? Self.cfDictInt(batteryDict, Self.kLegacyVoltage)
             ?? 0
@@ -244,31 +257,41 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
             ?? Self.cfDictInt(batteryDict, Self.kCycleCount)
             ?? 0
 
-        // UI SoC & Raw SoC (never fabricate 0% from a missing Current capacity)
+        // UI SoC, Raw SoC, and true mAh capacities (never treat Apple Silicon's scaled 0..100 as mAh).
         if canReuseBatteryData, let cachedUi = cachedUiSoc, let cachedRaw = cachedRawSoc {
             snap.hasSocReading = true
             snap.isSampleValid = true
             snap.uiSoc = cachedUi
             snap.rawSoc = cachedRaw
+            snap.maxCapacityMah = topAppleRawMax ?? cachedRawMaxCapacityMah ?? 0
+            snap.currentCapacityMah = topAppleRawCur ?? cachedRawCurrentCapacityMah ?? 0
         } else {
-            let directUiSoc = Self.cfDictInt(batteryDict, Self.kUISoc)
-            let fallbackSoc: Int? = {
-                guard let cur = rawCurCap, let maxC = rawMaxCap, maxC > 0, cur >= 0 else { return nil }
-                return Int((Double(cur) / Double(maxC) * 100.0).rounded())
-            }()
-            if let rawUi = directUiSoc ?? fallbackSoc {
+            let resolved = BatteryReader.resolveCapacities(
+                legacyCurrent: rawCurCap,
+                legacyCapacity: rawMaxCap,
+                topAppleRawCurrent: topAppleRawCur,
+                topAppleRawMax: topAppleRawMax,
+                topNominalChargeCapacity: topNominalCap,
+                batteryDataAppleRawCurrent: bdAppleRawCur,
+                batteryDataAppleRawMax: bdAppleRawMax,
+                batteryDataUISoc: bdUiSoc,
+                batteryDataRawSoc: bdRawSoc
+            )
+            snap.currentCapacityMah = resolved.currentCapacityMah
+            snap.maxCapacityMah = resolved.maxCapacityMah
+            if let uiSoc = resolved.uiSoc {
                 snap.hasSocReading = true
                 snap.isSampleValid = true
-                let uiSoc = max(0, min(100, rawUi))
-                let rawSoc = max(0, min(100, Self.cfDictInt(batteryDict, Self.kStateOfCharge) ?? uiSoc))
                 snap.uiSoc = uiSoc
-                snap.rawSoc = rawSoc
+                snap.rawSoc = resolved.rawSoc ?? uiSoc
                 if legacyDict != nil && batteryDict != nil {
                     lastLegacyCurrent = rawCurCap
                     lastLegacyCapacity = rawMaxCap
                     lastLegacyFlags = legacyFlags
-                    cachedUiSoc = uiSoc
-                    cachedRawSoc = rawSoc
+                    cachedUiSoc = snap.uiSoc
+                    cachedRawSoc = snap.rawSoc
+                    cachedRawMaxCapacityMah = snap.maxCapacityMah > 0 ? snap.maxCapacityMah : nil
+                    cachedRawCurrentCapacityMah = snap.currentCapacityMah > 0 ? snap.currentCapacityMah : nil
                     cachedBatteryDataSysPower = Self.cfDictDouble(batteryDict, Self.kSystemPower)
                     cachedBatteryDataAdpPower = Self.cfDictDouble(batteryDict, Self.kAdapterPower)
                     lastBatteryDataReadNs = nowNs
@@ -335,6 +358,10 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
             }
             if let sysIn = Self.cfDictDouble(ptDict, Self.kSystemPowerIn) {
                 snap.adapterPowerInW = sysIn / 1000.0
+            } else if let vIn = Self.cfDictDouble(ptDict, Self.kSystemVoltageIn),
+                      let iIn = Self.cfDictDouble(ptDict, Self.kSystemCurrentIn),
+                      vIn > 0, iIn > 0 {
+                snap.adapterPowerInW = (vIn / 1000.0) * (iIn / 1000.0)
             } else if let adpP = Self.cfDictDouble(batteryDict, Self.kAdapterPower) {
                 snap.adapterPowerInW = adpP
             }
@@ -384,6 +411,48 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
         snap.adapterVoltageMv = cachedAdapterVoltageMv
         snap.adapterCurrentMa = cachedAdapterCurrentMa
         return snap
+    }
+
+    func readDiagnosticDump() -> BatteryIORegistryDiagnostics {
+        lock.lock()
+        defer { lock.unlock() }
+        let svc = acquireServiceLocked()
+        guard svc != IO_OBJECT_NULL else {
+            return BatteryIORegistryDiagnostics(servicePresent: false)
+        }
+        let legacyCF = Self.readProp(svc, Self.kLegacyBatteryInfo)
+        let legacyDict: CFDictionary? = (legacyCF != nil && CFGetTypeID(legacyCF!) == CFDictionaryGetTypeID())
+            ? unsafeDowncast(legacyCF!, to: CFDictionary.self)
+            : nil
+        let batteryCF = Self.readProp(svc, Self.kBatteryData)
+        let batteryDict: CFDictionary? = (batteryCF != nil && CFGetTypeID(batteryCF!) == CFDictionaryGetTypeID())
+            ? unsafeDowncast(batteryCF!, to: CFDictionary.self)
+            : nil
+        let ptCF = Self.readProp(svc, Self.kPowerTelemetryData)
+        let ptDict: CFDictionary? = (ptCF != nil && CFGetTypeID(ptCF!) == CFDictionaryGetTypeID())
+            ? unsafeDowncast(ptCF!, to: CFDictionary.self)
+            : nil
+
+        let tempRaw = Self.cfInt(Self.readProp(svc, Self.kTemperature))
+        return BatteryIORegistryDiagnostics(
+            servicePresent: true,
+            legacyCurrent: Self.cfDictInt(legacyDict, Self.kLegacyCurrent),
+            legacyCapacity: Self.cfDictInt(legacyDict, Self.kLegacyCapacity),
+            topAppleRawCurrentCapacity: Self.cfInt(Self.readProp(svc, Self.kAppleRawCurrentCapacity)),
+            topAppleRawMaxCapacity: Self.cfInt(Self.readProp(svc, Self.kAppleRawMaxCapacity)),
+            topNominalChargeCapacity: Self.cfInt(Self.readProp(svc, Self.kNominalChargeCapacity)),
+            topDesignCapacity: Self.cfInt(Self.readProp(svc, Self.kDesignCapacity)),
+            hasBatteryData: batteryDict != nil,
+            batteryDataAppleRawMaxCapacity: Self.cfDictInt(batteryDict, Self.kAppleRawMaxCapacity),
+            batteryDataAppleRawCurrentCapacity: Self.cfDictInt(batteryDict, Self.kAppleRawCurrentCapacity),
+            batteryDataDesignCapacity: Self.cfDictInt(batteryDict, Self.kDesignCapacity),
+            batteryDataUISoc: Self.cfDictInt(batteryDict, Self.kUISoc),
+            batteryDataRawSoc: Self.cfDictInt(batteryDict, Self.kStateOfCharge),
+            hasPowerTelemetryData: ptDict != nil,
+            temperatureRaw: tempRaw,
+            temperatureDeciKelvinC: tempRaw.map { Double($0) / 10.0 - 273.15 },
+            temperatureCentiCelsiusC: tempRaw.map { Double($0) / 100.0 }
+        )
     }
 
     // MARK: - Zero-Bridge CoreFoundation Value Extractors
@@ -474,8 +543,99 @@ private final class SmartBatteryServiceCache: @unchecked Sendable {
     }
 }
 
+public struct BatteryIORegistryDiagnostics: Sendable, Equatable {
+    public var servicePresent: Bool
+    public var legacyCurrent: Int?
+    public var legacyCapacity: Int?
+    public var topAppleRawCurrentCapacity: Int?
+    public var topAppleRawMaxCapacity: Int?
+    public var topNominalChargeCapacity: Int?
+    public var topDesignCapacity: Int?
+    public var hasBatteryData: Bool = false
+    public var batteryDataAppleRawMaxCapacity: Int?
+    public var batteryDataAppleRawCurrentCapacity: Int?
+    public var batteryDataDesignCapacity: Int?
+    public var batteryDataUISoc: Int?
+    public var batteryDataRawSoc: Int?
+    public var hasPowerTelemetryData: Bool = false
+    public var temperatureRaw: Int?
+    public var temperatureDeciKelvinC: Double?
+    public var temperatureCentiCelsiusC: Double?
+}
+
 public struct BatteryReader: Sendable {
     public init() {}
+
+    public func readDiagnosticDump() -> BatteryIORegistryDiagnostics {
+        SmartBatteryServiceCache.shared.readDiagnosticDump()
+    }
+
+    internal struct ResolvedCapacities: Equatable {
+        var currentCapacityMah: Int
+        var maxCapacityMah: Int
+        var uiSoc: Int?
+        var rawSoc: Int?
+    }
+
+    internal static func resolveCapacities(
+        legacyCurrent: Int?,
+        legacyCapacity: Int?,
+        topAppleRawCurrent: Int?,
+        topAppleRawMax: Int?,
+        topNominalChargeCapacity: Int?,
+        batteryDataAppleRawCurrent: Int?,
+        batteryDataAppleRawMax: Int?,
+        batteryDataUISoc: Int?,
+        batteryDataRawSoc: Int?
+    ) -> ResolvedCapacities {
+        // Apple Silicon & macOS 27 expose percentage (0..100) in LegacyBatteryInfo.Capacity;
+        // real mAh values live in AppleRawMaxCapacity (top-level or inside BatteryData).
+        let maxMah: Int = {
+            if let v = topAppleRawMax, v > 0 { return v }
+            if let v = batteryDataAppleRawMax, v > 0 { return v }
+            if let v = topNominalChargeCapacity, v > 0 { return v }
+            if let v = legacyCapacity, v > 100 { return v }
+            return 0
+        }()
+
+        let legacyIsPercentage = (legacyCapacity == 100)
+        let uiSoc: Int? = {
+            if let direct = batteryDataUISoc {
+                return max(0, min(100, direct))
+            }
+            if legacyIsPercentage, let pct = legacyCurrent, (0...100).contains(pct) {
+                return pct
+            }
+            if let cur = legacyCurrent, let maxC = legacyCapacity, maxC > 0, cur >= 0 {
+                return max(0, min(100, Int((Double(cur) / Double(maxC) * 100.0).rounded())))
+            }
+            if let cur = topAppleRawCurrent ?? batteryDataAppleRawCurrent, maxMah > 0, cur >= 0 {
+                return max(0, min(100, Int((Double(cur) / Double(maxMah) * 100.0).rounded())))
+            }
+            return nil
+        }()
+
+        let currentMah: Int = {
+            if let v = topAppleRawCurrent, v >= 0 { return v }
+            if let v = batteryDataAppleRawCurrent, v >= 0 { return v }
+            if let v = legacyCurrent, let maxC = legacyCapacity, maxC > 100, v >= 0 { return v }
+            if let soc = uiSoc, maxMah > 100 {
+                return Int((Double(maxMah) * Double(soc) / 100.0).rounded())
+            }
+            return 0
+        }()
+
+        let rawSoc = uiSoc.map { fallback in
+            max(0, min(100, batteryDataRawSoc ?? fallback))
+        }
+
+        return ResolvedCapacities(
+            currentCapacityMah: currentMah,
+            maxCapacityMah: maxMah,
+            uiSoc: uiSoc,
+            rawSoc: rawSoc
+        )
+    }
 
     public func readTelemetry(
         smc: (any SMCControlling)? = nil,
@@ -496,7 +656,9 @@ public struct BatteryReader: Sendable {
             : 0.0
 
         let iokitTempC: Double? = raw.temperatureRaw.flatMap { t in
-            t > 0 ? (Double(t) / 10.0 - 273.15) : nil
+            guard t > 0 else { return nil }
+            let celsius = Double(t) / 10.0 - 273.15
+            return (celsius > 0.0 && celsius <= 110.0) ? celsius : nil
         }
 
         // SMC reads according to strategy
@@ -609,12 +771,15 @@ public struct BatteryReader: Sendable {
         let batteryPowerWatts: Double = smcBatteryW
             ?? ((Double(raw.voltageMv) / 1000.0) * (Double(raw.amperageMa) / 1000.0))
 
-        let systemPowerWatts: Double = smcSystemW
-            ?? raw.systemLoadW
-            ?? 0.0
-
         let adapterPowerWatts: Double = smcAdapterW
             ?? (raw.externalConnected ? (raw.adapterPowerInW ?? 0.0) : 0.0)
+
+        let derivedSystemW: Double = raw.externalConnected && adapterPowerWatts > 0
+            ? max(0.0, adapterPowerWatts - batteryPowerWatts)
+            : abs(batteryPowerWatts)
+        let systemPowerWatts: Double = smcSystemW
+            ?? raw.systemLoadW
+            ?? derivedSystemW
 
         // Cell voltages & delta
         let cellSourceIsSMC = raw.ioregCells.isEmpty && !smcCells.isEmpty

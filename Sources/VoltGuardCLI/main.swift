@@ -124,10 +124,30 @@ private func printDaemonStatus(_ status: DaemonStatus) {
     print("------------------------------------------------------------")
     printTelemetrySection(t)
     print("------------------------------------------------------------")
-    let bclmNow = t.smcBclm.map(String.init) ?? "N/A"
-    print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (offset -\(c.hardwareOffset) -> target BCLM \(status.targetBclm), SMC BCLM \(bclmNow))")
+    print("  Control Backend: \(status.chargeControlBackend.displayName)")
+    if status.chargeControlBackend.isIntelBCLM {
+        let bclmNow = t.smcBclm.map(String.init) ?? "N/A"
+        print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (offset -\(c.hardwareOffset) -> target BCLM \(status.targetBclm), SMC BCLM \(bclmNow))")
+    } else if status.chargeControlBackend == .appleSiliconFirmware {
+        let fwRange: String
+        if let lo = t.smcFirmwareLower, let hi = t.smcFirmwareUpper {
+            fwRange = "\(lo)%–\(hi)%"
+        } else {
+            fwRange = "n/a"
+        }
+        print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (firmware window \(fwRange))")
+    } else if status.chargeControlBackend.usesSoftwareChargingSwitch {
+        let switchState = t.smcChargingInhibited.map { $0 ? "Inhibited (Hold)" : "Allowed (Charge)" } ?? "n/a"
+        print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (\(status.chargeControlBackend.shortBadgeLabel): \(switchState))")
+    } else if status.chargeControlBackend == .appleSiliconPowerUI {
+        let discrete = status.supportedNativeLimits.isEmpty ? "default" : status.supportedNativeLimits.map(String.init).joined(separator: ",")
+        print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (PowerUI limits: [\(discrete)])")
+    } else {
+        print("  Charge Limit   : Read-only (no writable charge-control backend detected)")
+    }
+    let cutoffLabel = status.adapterCutoffKey?.rawValue ?? "AC Cutoff"
     let ch0jState = status.ch0jActive ? "ACTIVE (Adapter Inhibited)" : "Off"
-    print("  CH0J Support   : \(status.ch0jCapability.rawValue) | State: \(ch0jState)")
+    print("  \(cutoffLabel) Support   : \(status.ch0jCapability.rawValue) | State: \(ch0jState)")
 
     var features: [String] = []
     if c.sailingModeEnabled {
@@ -642,12 +662,19 @@ private func runProbe() -> Int32 {
             return 1
         }
     } catch {
-        fputs("Daemon offline (\(error.localizedDescription)); running local SMC probe...\n", stderr)
+        fputs("Daemon offline (\(error.localizedDescription)); running local hardware probe...\n", stderr)
         do {
             let smc = try SMCClient()
-            let cap = smc.probeCH0J()
-            let bclm = try? smc.readBCLM()
-            print("Local Probe: SMC OK | BCLM=\(bclm.map(String.init) ?? "unreadable") | CH0J=\(cap.rawValue)")
+            let powerUI = PowerUIClient()
+            let detected = smc.detectChargeControlBackend(powerUI: powerUI)
+            let adapterProbe = smc.probeAdapterCutoff(backend: detected.backend)
+            let bclm = (detected.backend.isIntelBCLM) ? (try? smc.readBCLM()) : nil
+            let cutoffLabel = adapterProbe.key?.rawValue ?? "none"
+            let bclmSuffix = bclm.map { " | BCLM=\($0)" } ?? ""
+            print("Local Probe: SMC OK | backend=\(detected.backend.rawValue)\(bclmSuffix) | cutoff=\(cutoffLabel):\(adapterProbe.capability.rawValue)")
+            if !detected.supportedNativeLimits.isEmpty {
+                print("PowerUI Limits: \(detected.supportedNativeLimits)")
+            }
             return 0
         } catch {
             fputs("Local SMC probe failed: \(error.localizedDescription)\n", stderr)

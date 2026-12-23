@@ -33,6 +33,9 @@ public struct FastSharedSnapshot: Sendable, Equatable {
     public var adapterPowerWatts: Double
     public var temperatureC: Double
     public var jsonLength: Int
+    public var chargeControlBackend: ChargeControlBackend = .intelBCLM
+    public var adapterCutoffKey: AdapterCutoffKey? = nil
+    public var chargingInhibited: Bool = false
 
     public var uptimeSeconds: Int {
         let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -82,7 +85,9 @@ private enum ShmLayout {
     static let offJsonLength = 92        // UInt32
     static let offModeRaw = 96           // UInt8
     static let offCh0jCapRaw = 97        // UInt8
-    // bytes 98..103 reserved padding
+    static let offBackendRaw = 98        // UInt8
+    static let offAdapterCutoffKeyRaw = 99 // UInt8
+    // bytes 100..103 reserved padding
     static let offBatteryW = 104         // Double
     static let offSystemW = 112          // Double
     static let offAdapterW = 120         // Double
@@ -99,6 +104,7 @@ private enum ShmLayout {
     static let flagSailingHolding: UInt32    = 1 << 7
     static let flagHeatPaused: UInt32        = 1 << 8
     static let flagCh0jActive: UInt32        = 1 << 9
+    static let flagChargingInhibited: UInt32 = 1 << 10
 
     static func encodeMode(_ mode: OperatingMode) -> UInt8 {
         switch mode {
@@ -148,6 +154,46 @@ private enum ShmLayout {
         case 2: return .restrictedByOS
         case 3: return .notPresent
         default: return .unknown
+        }
+    }
+
+    static func encodeBackend(_ backend: ChargeControlBackend) -> UInt8 {
+        switch backend {
+        case .intelBCLM: return 0
+        case .appleSiliconFirmware: return 1
+        case .appleSiliconCHTE: return 2
+        case .appleSiliconCH0B: return 3
+        case .appleSiliconPowerUI: return 4
+        case .unsupported: return 5
+        }
+    }
+
+    static func decodeBackend(_ raw: UInt8) -> ChargeControlBackend {
+        switch raw {
+        case 1: return .appleSiliconFirmware
+        case 2: return .appleSiliconCHTE
+        case 3: return .appleSiliconCH0B
+        case 4: return .appleSiliconPowerUI
+        case 5: return .unsupported
+        default: return .intelBCLM
+        }
+    }
+
+    static func encodeAdapterCutoffKey(_ key: AdapterCutoffKey?) -> UInt8 {
+        switch key {
+        case .none: return 0
+        case .ch0j: return 1
+        case .ch0i: return 2
+        case .chie: return 3
+        }
+    }
+
+    static func decodeAdapterCutoffKey(_ raw: UInt8) -> AdapterCutoffKey? {
+        switch raw {
+        case 1: return .ch0j
+        case 2: return .ch0i
+        case 3: return .chie
+        default: return nil
         }
     }
 }
@@ -261,6 +307,7 @@ public final class SharedMemoryWriter: @unchecked Sendable {
         if status.sailingHolding { flags |= ShmLayout.flagSailingHolding }
         if status.heatPaused { flags |= ShmLayout.flagHeatPaused }
         if status.ch0jActive { flags |= ShmLayout.flagCh0jActive }
+        if status.chargingInhibited { flags |= ShmLayout.flagChargingInhibited }
 
         ptr.storeBytes(of: status.daemonPid, toByteOffset: ShmLayout.offDaemonPid, as: Int32.self)
         ptr.storeBytes(of: flags, toByteOffset: ShmLayout.offFlags, as: UInt32.self)
@@ -276,6 +323,8 @@ public final class SharedMemoryWriter: @unchecked Sendable {
         ptr.storeBytes(of: Int32(t.smcBclm ?? -1), toByteOffset: ShmLayout.offSmcBclm, as: Int32.self)
         ptr.storeBytes(of: ShmLayout.encodeMode(status.mode), toByteOffset: ShmLayout.offModeRaw, as: UInt8.self)
         ptr.storeBytes(of: ShmLayout.encodeCH0J(status.ch0jCapability), toByteOffset: ShmLayout.offCh0jCapRaw, as: UInt8.self)
+        ptr.storeBytes(of: ShmLayout.encodeBackend(status.chargeControlBackend), toByteOffset: ShmLayout.offBackendRaw, as: UInt8.self)
+        ptr.storeBytes(of: ShmLayout.encodeAdapterCutoffKey(status.adapterCutoffKey), toByteOffset: ShmLayout.offAdapterCutoffKeyRaw, as: UInt8.self)
         ptr.storeBytes(of: t.batteryPowerWatts, toByteOffset: ShmLayout.offBatteryW, as: Double.self)
         ptr.storeBytes(of: t.systemPowerWatts, toByteOffset: ShmLayout.offSystemW, as: Double.self)
         ptr.storeBytes(of: t.adapterPowerWatts, toByteOffset: ShmLayout.offAdapterW, as: Double.self)
@@ -552,6 +601,8 @@ public final class SharedMemoryReader: @unchecked Sendable {
         let jsonLen = Int(ptr.load(fromByteOffset: ShmLayout.offJsonLength, as: UInt32.self))
         let modeRaw = ptr.load(fromByteOffset: ShmLayout.offModeRaw, as: UInt8.self)
         let ch0jCapRaw = ptr.load(fromByteOffset: ShmLayout.offCh0jCapRaw, as: UInt8.self)
+        let backendRaw = ptr.load(fromByteOffset: ShmLayout.offBackendRaw, as: UInt8.self)
+        let cutoffKeyRaw = ptr.load(fromByteOffset: ShmLayout.offAdapterCutoffKeyRaw, as: UInt8.self)
         let batteryW = ptr.load(fromByteOffset: ShmLayout.offBatteryW, as: Double.self)
         let systemW = ptr.load(fromByteOffset: ShmLayout.offSystemW, as: Double.self)
         let adapterW = ptr.load(fromByteOffset: ShmLayout.offAdapterW, as: Double.self)
@@ -586,7 +637,10 @@ public final class SharedMemoryReader: @unchecked Sendable {
             systemPowerWatts: systemW,
             adapterPowerWatts: adapterW,
             temperatureC: tempC,
-            jsonLength: jsonLen
+            jsonLength: jsonLen,
+            chargeControlBackend: ShmLayout.decodeBackend(backendRaw),
+            adapterCutoffKey: ShmLayout.decodeAdapterCutoffKey(cutoffKeyRaw),
+            chargingInhibited: (flags & ShmLayout.flagChargingInhibited) != 0
         )
     }
 }

@@ -71,15 +71,15 @@ pkill -x voltguardd 2>/dev/null || true
 SMC_RESET_OK=false
 SMC_RESET_SKIPPED=false
 if [[ -x /usr/local/bin/voltguardd ]]; then
-    echo "==> Resetting SMC to Apple defaults (CH0J=0, BCLM=100)..."
+    echo "==> Resetting charging hardware to Apple defaults..."
     if /usr/local/bin/voltguardd --reset; then
         SMC_RESET_OK=true
     else
-        echo "Warning: SMC reset returned non-zero status; retaining /usr/local/bin/voltguardd for recovery." >&2
+        echo "Warning: Hardware reset returned non-zero status; retaining /usr/local/bin/voltguardd for recovery." >&2
     fi
 else
     SMC_RESET_SKIPPED=true
-    echo "Warning: /usr/local/bin/voltguardd not found; skipped SMC reset." >&2
+    echo "Warning: /usr/local/bin/voltguardd not found; skipped hardware reset." >&2
 fi
 
 echo "==> Removing installed files..."
@@ -102,11 +102,11 @@ fi
 
 echo ""
 if [[ "${SMC_RESET_OK}" == true ]]; then
-    echo "==> VoltGuard has been uninstalled and SMC defaults verified (CH0J=0, BCLM=100)."
+    echo "==> VoltGuard has been uninstalled and Apple charging defaults verified."
 elif [[ "${SMC_RESET_SKIPPED}" == true ]]; then
-    echo "==> VoltGuard has been uninstalled (SMC reset was skipped because voltguardd was not present)."
+    echo "==> VoltGuard has been uninstalled (hardware reset was skipped because voltguardd was not present)."
 else
-    echo "==> VoltGuard files removed, EXCEPT /usr/local/bin/voltguardd was kept because SMC reset could not be verified." >&2
+    echo "==> VoltGuard files removed, EXCEPT /usr/local/bin/voltguardd was kept because hardware reset could not be verified." >&2
     echo "    Run: sudo /usr/local/bin/voltguardd --reset" >&2
     exit 1
 fi

@@ -2180,4 +2180,330 @@ final class BatteryControllerTests: XCTestCase {
         }
         XCTAssertEqual(String(data: pipelined, encoding: .utf8), "{\"seq\":1}")
     }
+    // MARK: - Apple Silicon Support Tests
+
+    func testAppleSiliconFirmwareUInt32LECodecAndPowerUISnap() throws {
+        XCTAssertEqual(try SMCClient.decodeUInt32LE([0x32, 0x00, 0x00, 0x00], key: "bfE0"), 50)
+        XCTAssertEqual(try SMCClient.decodeUInt32LE([0x50, 0x00, 0x00, 0x00], key: "bfD0"), 80)
+
+        let enc50 = SMCClient.encodeUInt32LE(50)
+        XCTAssertEqual([enc50.0, enc50.1, enc50.2, enc50.3], [0x32, 0x00, 0x00, 0x00])
+        let enc80 = SMCClient.encodeUInt32LE(80)
+        XCTAssertEqual([enc80.0, enc80.1, enc80.2, enc80.3], [0x50, 0x00, 0x00, 0x00])
+
+        XCTAssertThrowsError(try SMCClient.decodeUInt32LE([0x50, 0x00], key: "bfD0"))
+
+        XCTAssertEqual(PowerUIClient.snapLimit(82, to: [80, 85, 90, 95, 100]), 80)
+        XCTAssertEqual(PowerUIClient.snapLimit(83, to: [80, 85, 90, 95, 100]), 85)
+        XCTAssertEqual(PowerUIClient.snapLimit(60, to: [80, 85, 90, 95, 100]), 80)
+        XCTAssertEqual(PowerUIClient.snapLimit(72, to: []), 72)
+    }
+
+    func testBatteryReaderResolveCapacitiesIntelAppleSiliconAndMacOS27() {
+        // 1. Intel T2: LegacyBatteryInfo reports true mAh
+        let intel = BatteryReader.resolveCapacities(
+            legacyCurrent: 6366,
+            legacyCapacity: 7355,
+            topAppleRawCurrent: 6366,
+            topAppleRawMax: 7355,
+            topNominalChargeCapacity: nil,
+            batteryDataAppleRawCurrent: nil,
+            batteryDataAppleRawMax: nil,
+            batteryDataUISoc: 91,
+            batteryDataRawSoc: 87
+        )
+        XCTAssertEqual(intel.maxCapacityMah, 7355)
+        XCTAssertEqual(intel.currentCapacityMah, 6366)
+        XCTAssertEqual(intel.uiSoc, 91)
+        XCTAssertEqual(intel.rawSoc, 87)
+
+        // 2. Apple Silicon (macOS 14-26): LegacyBatteryInfo reports percentage (0..100), real mAh in AppleRaw*
+        let asLegacy = BatteryReader.resolveCapacities(
+            legacyCurrent: 78,
+            legacyCapacity: 100,
+            topAppleRawCurrent: 4700,
+            topAppleRawMax: 6075,
+            topNominalChargeCapacity: 6100,
+            batteryDataAppleRawCurrent: nil,
+            batteryDataAppleRawMax: nil,
+            batteryDataUISoc: nil,
+            batteryDataRawSoc: nil
+        )
+        XCTAssertEqual(asLegacy.maxCapacityMah, 6075)
+        XCTAssertEqual(asLegacy.currentCapacityMah, 4700)
+        XCTAssertEqual(asLegacy.uiSoc, 78)
+        XCTAssertEqual(asLegacy.rawSoc, 78)
+
+        // 3. macOS 27: top-level AppleRawMaxCapacity absent, mAh moved into BatteryData
+        let macos27 = BatteryReader.resolveCapacities(
+            legacyCurrent: 80,
+            legacyCapacity: 100,
+            topAppleRawCurrent: nil,
+            topAppleRawMax: nil,
+            topNominalChargeCapacity: nil,
+            batteryDataAppleRawCurrent: 4600,
+            batteryDataAppleRawMax: 5750,
+            batteryDataUISoc: nil,
+            batteryDataRawSoc: nil
+        )
+        XCTAssertEqual(macos27.maxCapacityMah, 5750)
+        XCTAssertEqual(macos27.currentCapacityMah, 4600)
+        XCTAssertEqual(macos27.uiSoc, 80)
+
+        // 4. Missing AppleRaw* with scaled 100 in LegacyBatteryInfo must NOT report 100 mAh
+        let pctOnly = BatteryReader.resolveCapacities(
+            legacyCurrent: 65,
+            legacyCapacity: 100,
+            topAppleRawCurrent: nil,
+            topAppleRawMax: nil,
+            topNominalChargeCapacity: nil,
+            batteryDataAppleRawCurrent: nil,
+            batteryDataAppleRawMax: nil,
+            batteryDataUISoc: nil,
+            batteryDataRawSoc: nil
+        )
+        XCTAssertEqual(pctOnly.maxCapacityMah, 0)
+        XCTAssertEqual(pctOnly.currentCapacityMah, 0)
+        XCTAssertEqual(pctOnly.uiSoc, 65)
+    }
+
+    func testAppleSiliconBackendsOffsetSailingSleepFirmwareAndPowerUI() {
+        let cfg = VoltGuardConfig(
+            enabled: true,
+            chargeLimitUI: 80,
+            hardwareOffset: 3, // Ignored on Apple Silicon
+            sailingModeEnabled: true,
+            sailingDifference: 5, // 75%..80%
+            enforceOnSleepWake: true
+        )
+
+        // 1. Hardware offset ignored on Apple Silicon (targetBclm = 80, NOT 77)
+        let ch0bCharge = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 70, isCharging: true),
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCH0B
+        )
+        XCTAssertEqual(ch0bCharge.targetBclm, 80)
+        XCTAssertTrue(ch0bCharge.targetChargingEnabled)
+        XCTAssertTrue(ch0bCharge.statusNote.contains("CH0B"))
+
+        // 2. Binary switch sailing latch / unlatch (CHTE)
+        let chteHit = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 80, isCharging: false),
+            config: cfg,
+            state: ch0bCharge.updatedState,
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertTrue(chteHit.updatedState.sailingHolding)
+        XCTAssertFalse(chteHit.targetChargingEnabled)
+        XCTAssertEqual(chteHit.targetBclm, 75)
+
+        let chteHold = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 77, isCharging: false),
+            config: cfg,
+            state: chteHit.updatedState,
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertTrue(chteHold.updatedState.sailingHolding)
+        XCTAssertFalse(chteHold.targetChargingEnabled)
+
+        let chteResume = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 75, isCharging: true),
+            config: cfg,
+            state: chteHold.updatedState,
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertFalse(chteResume.updatedState.sailingHolding)
+        XCTAssertTrue(chteResume.targetChargingEnabled)
+
+        // 3. Binary switch pre-sleep safety disables charging even while below limit
+        var dischargeCfg = cfg
+        dischargeCfg.dischargeTargetUI = 50
+        let chteSleep = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 65, externalConnected: true, isCharging: true),
+            config: dischargeCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE,
+            isSleeping: true
+        )
+        XCTAssertFalse(chteSleep.targetChargingEnabled)
+        XCTAssertFalse(chteSleep.targetCh0j)
+
+        // 4. Firmware backend enforces hysteresis window (75..80) and disables cleanly when off
+        let fwActive = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 76, externalConnected: true, isCharging: true),
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconFirmware
+        )
+        XCTAssertTrue(fwActive.targetFirmwareActive)
+        XCTAssertEqual(fwActive.targetFirmwareLower, 75)
+        XCTAssertEqual(fwActive.targetFirmwareUpper, 80)
+
+        var offCfg = cfg
+        offCfg.enabled = false
+        let fwOff = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 76, externalConnected: true),
+            config: offCfg,
+            state: fwActive.updatedState,
+            ch0jCapability: .supported,
+            backend: .appleSiliconFirmware
+        )
+        XCTAssertFalse(fwOff.targetFirmwareActive)
+        XCTAssertTrue(fwOff.targetChargingEnabled)
+
+        // 5. PowerUI backend does not engage sailing window
+        let pui = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 80, externalConnected: true, isCharging: false),
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .notPresent,
+            backend: .appleSiliconPowerUI
+        )
+        XCTAssertFalse(pui.updatedState.sailingHolding)
+        XCTAssertTrue(pui.targetFirmwareActive)
+        XCTAssertEqual(pui.targetFirmwareUpper, 80)
+
+        // 6. Heat protection, Pause, Top Up, Forced Discharge, Calibration on CHTE
+        let heat = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 70, temperatureC: 42.0, externalConnected: true),
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertFalse(heat.targetChargingEnabled)
+        XCTAssertEqual(heat.mode, .heatProtected)
+
+        var pauseCfg = cfg; pauseCfg.pauseChargingActive = true
+        let paused = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 65, externalConnected: true),
+            config: pauseCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertFalse(paused.targetChargingEnabled)
+        XCTAssertEqual(paused.mode, .pausedOnAC)
+
+        var topUpCfg = cfg; topUpCfg.topUpActive = true
+        let topUp = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 85, externalConnected: true, isCharging: true),
+            config: topUpCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertTrue(topUp.targetChargingEnabled)
+        XCTAssertFalse(topUp.targetFirmwareActive)
+        XCTAssertEqual(topUp.mode, .topUp)
+
+        let dis = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 75, externalConnected: true),
+            config: dischargeCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertFalse(dis.targetChargingEnabled)
+        XCTAssertTrue(dis.targetCh0j)
+        XCTAssertEqual(dis.targetFirmwareUpper, 50)
+        XCTAssertEqual(dis.targetFirmwareLower, 45)
+        XCTAssertEqual(dis.mode, .discharging)
+
+        var calCfg = cfg
+        calCfg.calibration = CalibrationState(phase: .dischargingTo15, phaseStartedAt: Date(), holdDurationSeconds: 600)
+        let cal = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 60, externalConnected: true),
+            config: calCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .supported,
+            backend: .appleSiliconCHTE
+        )
+        XCTAssertFalse(cal.targetChargingEnabled)
+        XCTAssertTrue(cal.targetCh0j)
+        XCTAssertEqual(cal.targetFirmwareUpper, 15)
+        XCTAssertEqual(cal.targetFirmwareLower, 10)
+    }
+
+    func testAppleSiliconFieldsFastJSONAndSharedMemoryRoundTrip() throws {
+        let shmPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voltguard-as-\(UUID().uuidString).shm").path
+        defer { _ = unlink(shmPath) }
+
+        let status = DaemonStatus(
+            daemonPid: getpid(),
+            uptimeSeconds: 42,
+            configRevision: 11,
+            telemetry: BatteryTelemetry(
+                uiSoc: 78,
+                rawSoc: 78,
+                smcChargingInhibited: true,
+                smcFirmwareUpper: 80,
+                smcFirmwareLower: 75
+            ),
+            config: VoltGuardConfig(enabled: true, chargeLimitUI: 80),
+            mode: .sailing,
+            targetBclm: 75,
+            sailingHolding: true,
+            ch0jCapability: .supported,
+            chargeControlBackend: .appleSiliconFirmware,
+            adapterCutoffKey: .chie,
+            chargingInhibited: true,
+            supportedNativeLimits: [80, 85, 90, 95, 100]
+        )
+
+        // FastJSON <-> Foundation round-trip
+        let resp = IPCResponse(ok: true, status: status)
+        let fastEncoded = VoltGuardCodec.encodeResponse(resp)
+        let fDec = JSONDecoder(); fDec.dateDecodingStrategy = .iso8601
+        let decodedFoundation = try fDec.decode(IPCResponse.self, from: fastEncoded)
+        XCTAssertEqual(decodedFoundation.status?.chargeControlBackend, .appleSiliconFirmware)
+        XCTAssertEqual(decodedFoundation.status?.adapterCutoffKey, .chie)
+        XCTAssertEqual(decodedFoundation.status?.chargingInhibited, true)
+        XCTAssertEqual(decodedFoundation.status?.supportedNativeLimits, [80, 85, 90, 95, 100])
+        XCTAssertEqual(decodedFoundation.status?.telemetry.smcChargingInhibited, true)
+        XCTAssertEqual(decodedFoundation.status?.telemetry.smcFirmwareUpper, 80)
+        XCTAssertEqual(decodedFoundation.status?.telemetry.smcFirmwareLower, 75)
+
+        let decodedFast = try VoltGuardCodec.decodeResponse(from: fastEncoded)
+        XCTAssertEqual(decodedFast.status?.chargeControlBackend, .appleSiliconFirmware)
+        XCTAssertEqual(decodedFast.status?.adapterCutoffKey, .chie)
+        XCTAssertEqual(decodedFast.status?.chargingInhibited, true)
+        XCTAssertEqual(decodedFast.status?.supportedNativeLimits, [80, 85, 90, 95, 100])
+        XCTAssertEqual(decodedFast.status?.telemetry.smcChargingInhibited, true)
+        XCTAssertEqual(decodedFast.status?.telemetry.smcFirmwareUpper, 80)
+        XCTAssertEqual(decodedFast.status?.telemetry.smcFirmwareLower, 75)
+
+        // SharedMemory SeqLock round-trip
+        guard let writer = SharedMemoryWriter(path: shmPath) else {
+            XCTFail("Failed to create SharedMemoryWriter")
+            return
+        }
+        let reader = SharedMemoryReader(path: shmPath)
+        defer {
+            reader.close()
+            writer.close(unlinkFile: true)
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        writer.publish(
+            status: status,
+            encodedStatusJSON: VoltGuardCodec.encodeStatus(status),
+            startedAtUptimeNs: nowNs,
+            updatedAtUptimeNs: nowNs,
+            lastFullSMCUptimeNs: nowNs,
+            lastPowerUptimeNs: nowNs
+        )
+        let snap = try XCTUnwrap(reader.readFastSnapshot())
+        XCTAssertEqual(snap.chargeControlBackend, .appleSiliconFirmware)
+        XCTAssertEqual(snap.adapterCutoffKey, .chie)
+        XCTAssertTrue(snap.chargingInhibited)
+    }
 }

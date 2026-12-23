@@ -69,9 +69,9 @@ On Intel, turn off **Optimized Battery Charging** in **System Settings -> Batter
 
 ### Update and uninstall
 
-Choose **Update Now** in the banner or Software Updates settings. VoltGuard checks the package against the release SHA-256 manifest, asks for administrator permission, and restarts with your settings intact.
+Choose **Update Now** in the banner or Software Updates settings. VoltGuard downloads the release `.pkg`, checks it against the exact SHA-256 entry in `SHA256SUMS.txt`, runs `pkgutil --check-signature` (enforcing the pinned Developer ID Team ID when the current installation is Developer ID–signed; unsigned release `.pkg` files are accepted only when unpinned), re-verifies inside a root-owned staging directory, asks for administrator permission, and restarts with your settings intact.
 
-Run `voltguard update` to install the latest verified release in place (`--check`, `--from-source`, and `--force` are also supported). The menu bar app can also check GitHub Releases every 6 hours under **Settings -> General -> Software Updates** with no telemetry sent.
+Run `voltguard update` to use the same verified `.pkg` download and signature/publisher checks from the terminal (`--check`, `--from-source`, and `--force` are also supported). `--from-source` clones the resolved release tag (never mutable `main`) and builds locally; when the installed app or CLI is pinned to a Developer ID Team ID, `--from-source` requires `--force` because local source builds are ad-hoc signed. If the GitHub Releases API cannot be reached, `voltguard update` exits with an error instead of downloading `main/scripts/remote-install.sh`. The menu bar app can also check GitHub Releases every 6 hours under **Settings -> General -> Software Updates** with no telemetry sent.
 
 Uninstall restores charging defaults and removes all binaries, the app bundle, Login Items, and launchd plists:
 

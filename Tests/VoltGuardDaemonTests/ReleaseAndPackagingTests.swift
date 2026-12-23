@@ -157,4 +157,154 @@ final class ReleaseAndPackagingTests: XCTestCase {
             XCTAssertTrue(content.contains(#"public static let version = ""#), "\(rel) should match VoltGuardPaths.version declaration")
         }
     }
+
+    func testReleaseWorkflowJobGraphAndConditions() throws {
+        let workflow = try String(contentsOf: repoRoot.appendingPathComponent(".github/workflows/release.yml"), encoding: .utf8)
+
+        let validateBlock = try extractJobBlock("validate", in: workflow)
+        let tagReleaseBlock = try extractJobBlock("tag-release", in: workflow)
+        let buildBlock = try extractJobBlock("build", in: workflow)
+        let publishBlock = try extractJobBlock("publish", in: workflow)
+
+        XCTAssertTrue(validateBlock.contains("contents: read"))
+        XCTAssertTrue(validateBlock.contains("persist-credentials: false"))
+        XCTAssertTrue(tagReleaseBlock.contains("github.event_name == 'push' && github.ref == 'refs/heads/main'"))
+        XCTAssertTrue(buildBlock.contains("contents: read"))
+        XCTAssertTrue(buildBlock.contains("persist-credentials: false"))
+        XCTAssertTrue(buildBlock.contains("needs: [validate, tag-release]"))
+        XCTAssertTrue(publishBlock.contains("needs: [tag-release, build]"))
+
+        struct JobContext {
+            var eventName: String
+            var ref: String
+            var cancelled: Bool = false
+            var validateResult: String = "skipped"
+            var tagReleaseResult: String = "skipped"
+            var tagOutput: String = ""
+            var buildResult: String = "skipped"
+        }
+
+        // Mirrors GitHub Actions scheduling rules for the exact conditions in release.yml.
+        func shouldRunValidate(_ ctx: JobContext) -> Bool {
+            ctx.eventName == "pull_request" || ctx.eventName == "workflow_dispatch"
+        }
+        func shouldRunTagRelease(_ ctx: JobContext) -> Bool {
+            ctx.eventName == "push" && ctx.ref == "refs/heads/main"
+        }
+        func shouldRunBuild(_ ctx: JobContext) -> Bool {
+            guard buildBlock.contains("always() && !cancelled()") else { return false }
+            guard buildBlock.contains("needs.validate.result == 'success'") else { return false }
+            guard buildBlock.contains("needs.tag-release.result == 'success' && needs.tag-release.outputs.tag != ''") else { return false }
+            guard !ctx.cancelled else { return false }
+            return (
+                ((ctx.eventName == "pull_request" || ctx.eventName == "workflow_dispatch") && ctx.validateResult == "success") ||
+                (ctx.eventName == "push" && ctx.ref.hasPrefix("refs/tags/v")) ||
+                (ctx.eventName == "push" && ctx.ref == "refs/heads/main" && ctx.tagReleaseResult == "success" && !ctx.tagOutput.isEmpty)
+            )
+        }
+        func shouldRunPublish(_ ctx: JobContext) -> Bool {
+            // Without always(), GitHub Actions implicitly requires every `needs` job to be `success`,
+            // which previously skipped `publish` on manual `v*` tag pushes because `tag-release` is skipped.
+            guard publishBlock.contains("always() && !cancelled()") else { return false }
+            guard publishBlock.contains("needs.build.result == 'success'") else { return false }
+            guard publishBlock.contains("startsWith(github.ref, 'refs/tags/v')") else { return false }
+            guard publishBlock.contains("github.ref == 'refs/heads/main' && needs.tag-release.result == 'success' && needs.tag-release.outputs.tag != ''") else { return false }
+            guard !ctx.cancelled else { return false }
+            return (
+                ctx.eventName == "push" &&
+                ctx.buildResult == "success" &&
+                (
+                    ctx.ref.hasPrefix("refs/tags/v") ||
+                    (ctx.ref == "refs/heads/main" && ctx.tagReleaseResult == "success" && !ctx.tagOutput.isEmpty)
+                )
+            )
+        }
+
+        // 1. Manual v* tag push + build succeeds -> publish runs
+        let manualTagOk = JobContext(eventName: "push", ref: "refs/tags/v1.4.0", buildResult: "success")
+        XCTAssertFalse(shouldRunValidate(manualTagOk))
+        XCTAssertFalse(shouldRunTagRelease(manualTagOk))
+        XCTAssertTrue(shouldRunBuild(manualTagOk))
+        XCTAssertTrue(shouldRunPublish(manualTagOk))
+
+        // 2. Manual v* tag push + build fails -> publish skipped
+        let manualTagFail = JobContext(eventName: "push", ref: "refs/tags/v1.4.0", buildResult: "failure")
+        XCTAssertFalse(shouldRunPublish(manualTagFail))
+
+        // 3. main push with version bump + build succeeds -> publish runs
+        let mainBumpOk = JobContext(eventName: "push", ref: "refs/heads/main", tagReleaseResult: "success", tagOutput: "v1.4.0", buildResult: "success")
+        XCTAssertTrue(shouldRunTagRelease(mainBumpOk))
+        XCTAssertTrue(shouldRunBuild(mainBumpOk))
+        XCTAssertTrue(shouldRunPublish(mainBumpOk))
+
+        // 4. main push with version bump + build fails -> publish skipped
+        let mainBumpFail = JobContext(eventName: "push", ref: "refs/heads/main", tagReleaseResult: "success", tagOutput: "v1.4.0", buildResult: "failure")
+        XCTAssertFalse(shouldRunPublish(mainBumpFail))
+
+        // 5. main push without version bump -> build & publish skipped
+        let mainNoBump = JobContext(eventName: "push", ref: "refs/heads/main", tagReleaseResult: "success", tagOutput: "", buildResult: "skipped")
+        XCTAssertFalse(shouldRunBuild(mainNoBump))
+        XCTAssertFalse(shouldRunPublish(mainNoBump))
+
+        // 6. pull_request (validate passes) -> build runs, publish skipped
+        let prOk = JobContext(eventName: "pull_request", ref: "refs/pull/42/merge", validateResult: "success", buildResult: "success")
+        XCTAssertTrue(shouldRunValidate(prOk))
+        XCTAssertTrue(shouldRunBuild(prOk))
+        XCTAssertFalse(shouldRunPublish(prOk))
+
+        // 7. pull_request (validate fails) -> build & publish skipped
+        let prFail = JobContext(eventName: "pull_request", ref: "refs/pull/42/merge", validateResult: "failure", buildResult: "skipped")
+        XCTAssertFalse(shouldRunBuild(prFail))
+        XCTAssertFalse(shouldRunPublish(prFail))
+
+        // 8. workflow_dispatch dry run -> validate & build run, publish skipped
+        let dryRun = JobContext(eventName: "workflow_dispatch", ref: "refs/heads/main", validateResult: "success", buildResult: "success")
+        XCTAssertTrue(shouldRunValidate(dryRun))
+        XCTAssertTrue(shouldRunBuild(dryRun))
+        XCTAssertFalse(shouldRunPublish(dryRun))
+
+        // 9. Cancelled runs on manual tag or main -> build & publish skipped
+        let cancelledTag = JobContext(eventName: "push", ref: "refs/tags/v1.4.0", cancelled: true, buildResult: "success")
+        let cancelledMain = JobContext(eventName: "push", ref: "refs/heads/main", cancelled: true, tagReleaseResult: "success", tagOutput: "v1.4.0", buildResult: "success")
+        XCTAssertFalse(shouldRunBuild(cancelledTag))
+        XCTAssertFalse(shouldRunPublish(cancelledTag))
+        XCTAssertFalse(shouldRunBuild(cancelledMain))
+        XCTAssertFalse(shouldRunPublish(cancelledMain))
+    }
+
+    func testCLIUpdateUsesVerifiedPackagePathAndRejectsUnknownFlags() throws {
+        let cliSource = try String(contentsOf: repoRoot.appendingPathComponent("Sources/VoltGuardCLI/main.swift"), encoding: .utf8)
+        XCTAssertTrue(cliSource.contains("UpdatePackage.download"))
+        XCTAssertTrue(cliSource.contains("UpdatePackage.verifyPackageSignature"))
+        XCTAssertTrue(cliSource.contains("UpdateInstallCommandBuilder.buildPrivilegedInstallScript"))
+        XCTAssertFalse(cliSource.contains("raw.githubusercontent.com"))
+        XCTAssertFalse(cliSource.contains("remote-install.sh"))
+
+        let builtCLI = repoRoot.appendingPathComponent(".build/debug/voltguard")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: builtCLI.path), "Debug voltguard binary not found")
+
+        let help = try runProcess(builtCLI.path, arguments: ["update", "--help"])
+        XCTAssertEqual(help.exitCode, 0, help.output)
+        XCTAssertTrue(help.output.contains("--from-source"))
+
+        let unknown = try runProcess(builtCLI.path, arguments: ["update", "--unknown-flag-test"])
+        XCTAssertEqual(unknown.exitCode, 2, unknown.output)
+    }
+
+    private func extractJobBlock(_ jobName: String, in workflow: String) throws -> String {
+        let lines = workflow.components(separatedBy: .newlines)
+        guard let startIdx = lines.firstIndex(where: { $0 == "  \(jobName):" }) else {
+            XCTFail("Job '\(jobName)' not found in release.yml")
+            throw NSError(domain: "ReleaseAndPackagingTests", code: 1)
+        }
+        var endIdx = lines.count
+        for idx in (startIdx + 1)..<lines.count {
+            let line = lines[idx]
+            if line.hasPrefix("  ") && !line.hasPrefix("    ") && line.hasSuffix(":") {
+                endIdx = idx
+                break
+            }
+        }
+        return lines[startIdx..<endIdx].joined(separator: "\n")
+    }
 }

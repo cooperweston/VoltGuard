@@ -39,8 +39,8 @@ public enum PackageVerificationError: Error, LocalizedError, Equatable {
 }
 
 public enum UpdatePackage {
-    public static func download(_ update: ReleaseUpdateInfo) async throws -> (data: Data, digest: String) {
-        guard update.isUpdateAvailable, let package = update.pkgURL, let manifest = update.checksumsURL,
+    public static func download(_ update: ReleaseUpdateInfo, allowReinstall: Bool = false) async throws -> (data: Data, digest: String) {
+        guard (update.isUpdateAvailable || allowReinstall), let package = update.pkgURL, let manifest = update.checksumsURL,
               update.tagName.range(of: #"^v?[0-9][0-9A-Za-z.+-]*$"#, options: .regularExpression) != nil
         else { throw UpdateCheckError.invalidResponse }
         let base = "https://github.com/\(UpdateChecker.defaultRepo)/releases/download/\(update.tagName)/"
@@ -54,10 +54,17 @@ public enum UpdatePackage {
         return (data, digest)
     }
 
-    /// Reads the signing Team ID from an app bundle (nil for unsigned or ad-hoc signed bundles).
-    public static func currentBundleTeamID(bundleURL: URL = Bundle.main.bundleURL) -> String? {
+    public static func currentCodeURL() -> URL {
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            return Bundle.main.bundleURL
+        }
+        return Bundle.main.executableURL ?? Bundle.main.bundleURL
+    }
+
+    /// Reads the signing Team ID from a bundle or bare Mach-O executable (nil for unsigned or ad-hoc signed code).
+    public static func teamID(at codeURL: URL) -> String? {
         var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+        guard SecStaticCodeCreateWithPath(codeURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
               let code = staticCode else {
             return nil
         }
@@ -71,7 +78,19 @@ public enum UpdatePackage {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    public static func defaultSignaturePolicy(pinnedTeamID: String? = currentBundleTeamID()) -> PackageSignaturePolicy {
+    /// Reads the signing Team ID from an app bundle or executable (nil for unsigned or ad-hoc signed code).
+    public static func currentBundleTeamID(bundleURL: URL = currentCodeURL()) -> String? {
+        teamID(at: bundleURL)
+    }
+
+    public static func currentInstallationTeamID(
+        currentCodeURL: URL = currentCodeURL(),
+        installedAppURL: URL = URL(fileURLWithPath: "/Applications/VoltGuard.app")
+    ) -> String? {
+        teamID(at: currentCodeURL) ?? teamID(at: installedAppURL)
+    }
+
+    public static func defaultSignaturePolicy(pinnedTeamID: String? = currentInstallationTeamID()) -> PackageSignaturePolicy {
         if let pinnedTeamID, !pinnedTeamID.isEmpty {
             return .requireTeamID(pinnedTeamID)
         }
@@ -133,21 +152,49 @@ public enum UpdatePackage {
         exitCode: Int32
     ) -> Result<PackageSignatureStatus, PackageVerificationError> {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard exitCode == 0 else {
-            return .failure(.signatureCheckFailed(trimmed.isEmpty ? "pkgutil exited with status \(exitCode)." : trimmed))
+        guard !trimmed.isEmpty else {
+            return .failure(.signatureCheckFailed("pkgutil exited with status \(exitCode)."))
         }
 
         let lower = trimmed.lowercased()
-        if lower.contains("status: package is invalid") || lower.contains("not trusted") || lower.contains("status: invalid") {
+        if lower.contains("could not open package") || lower.contains("package does not exist") {
             return .failure(.signatureCheckFailed(trimmed))
         }
-        if lower.contains("status: no signature") || lower.contains("status: unsigned") {
+
+        var statusValue: String?
+        let lines = trimmed.split(whereSeparator: \.isNewline)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.lowercased().hasPrefix("status:") {
+                statusValue = String(line.dropFirst("status:".count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+
+        guard let statusValue else {
+            return .failure(.signatureCheckFailed(trimmed))
+        }
+
+        let statusLower = statusValue.lowercased()
+        if statusLower.contains("invalid")
+            || statusLower.contains("not trusted")
+            || statusLower.contains("expired")
+            || statusLower.contains("revoked") {
+            return .failure(.signatureCheckFailed(trimmed))
+        }
+
+        // macOS `pkgutil --check-signature` exits 1 for valid unsigned packages (`Status: no signature`).
+        if (statusLower == "no signature" || statusLower == "unsigned") && (exitCode == 0 || exitCode == 1) {
             return .success(.unsigned)
         }
-        if lower.contains("status: signed") {
+
+        if statusLower.hasPrefix("signed") {
+            guard exitCode == 0 else {
+                return .failure(.signatureCheckFailed(trimmed))
+            }
             var authority: String?
             var teamID: String?
-            for rawLine in trimmed.split(whereSeparator: \.isNewline) {
+            for rawLine in lines {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 if line.hasPrefix("1. ") {
                     let value = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
@@ -164,7 +211,7 @@ public enum UpdatePackage {
             return .success(.signed(teamID: teamID, authority: authority))
         }
 
-        return .failure(.signatureCheckFailed(trimmed.isEmpty ? "Unrecognized pkgutil output." : trimmed))
+        return .failure(.signatureCheckFailed(trimmed))
     }
 
     public static func verifyPackageSignature(
@@ -247,8 +294,9 @@ public enum UpdateInstallCommandBuilder {
         if let requiredTeamID {
             let quotedTeamPattern = shellSingleQuote("(\(requiredTeamID))")
             lines.append(#"sig_out=$(/usr/sbin/pkgutil --check-signature "$dir/update.pkg")"#)
-            lines.append(#"printf '%s\n' "$sig_out" | /usr/bin/grep -q 'Status: signed'"#)
-            lines.append(#"printf '%s\n' "$sig_out" | /usr/bin/grep -Fq -- "# + quotedTeamPattern)
+            lines.append(#"printf '%s\n' "$sig_out" | /usr/bin/grep -Eq '^[[:space:]]*Status:[[:space:]]*signed'"#)
+            lines.append(#"! printf '%s\n' "$sig_out" | /usr/bin/grep -Eiq 'not trusted|invalid|expired|revoked'"#)
+            lines.append(#"printf '%s\n' "$sig_out" | /usr/bin/grep -E '^[[:space:]]*1\.' | /usr/bin/grep -Fq -- "# + quotedTeamPattern)
         }
 
         lines.append(#"/usr/sbin/installer -pkg "$dir/update.pkg" -target /"#)

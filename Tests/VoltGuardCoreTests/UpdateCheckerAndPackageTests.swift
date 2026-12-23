@@ -160,9 +160,37 @@ final class UpdateCheckerAndPackageTests: XCTestCase {
            Status: no signature
         """
         XCTAssertEqual(
+            UpdatePackage.parsePkgutilSignatureOutput(unsignedOutput, exitCode: 1),
+            .success(.unsigned)
+        )
+        XCTAssertEqual(
             UpdatePackage.parsePkgutilSignatureOutput(unsignedOutput, exitCode: 0),
             .success(.unsigned)
         )
+
+        guard case .failure(.signatureCheckFailed) = UpdatePackage.parsePkgutilSignatureOutput(devIDOutput, exitCode: 1) else {
+            return XCTFail("Expected failure when signed output reports non-zero exit code")
+        }
+
+        let expiredOutput = """
+        Package "Expired.pkg":
+           Status: signed by a developer certificate that has expired
+           Certificate Chain:
+            1. Developer ID Installer: Example Corp (AB12CD34EF)
+        """
+        guard case .failure(.signatureCheckFailed) = UpdatePackage.parsePkgutilSignatureOutput(expiredOutput, exitCode: 0) else {
+            return XCTFail("Expected failure for expired certificate")
+        }
+
+        let revokedOutput = """
+        Package "Revoked.pkg":
+           Status: signed by a developer certificate that was revoked
+           Certificate Chain:
+            1. Developer ID Installer: Example Corp (AB12CD34EF)
+        """
+        guard case .failure(.signatureCheckFailed) = UpdatePackage.parsePkgutilSignatureOutput(revokedOutput, exitCode: 0) else {
+            return XCTFail("Expected failure for revoked certificate")
+        }
 
         let invalidOutput = """
         Package "Tampered.pkg":
@@ -180,8 +208,71 @@ final class UpdateCheckerAndPackageTests: XCTestCase {
             return XCTFail("Expected failure for untrusted signature")
         }
 
+        guard case .failure(.signatureCheckFailed) = UpdatePackage.parsePkgutilSignatureOutput("Could not open package: /tmp/bad.pkg", exitCode: 1) else {
+            return XCTFail("Expected failure for unreadable package")
+        }
+
         guard case .failure(.signatureCheckFailed) = UpdatePackage.parsePkgutilSignatureOutput("pkgutil failed", exitCode: 1) else {
             return XCTFail("Expected failure for non-zero exit code")
+        }
+    }
+
+    func testVerifyPackageSignatureRealUnsignedCorruptAndMissingPackages() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vg-sigtest-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let unsignedURL = dir.appendingPathComponent("unsigned.pkg")
+        let pkgbuild = Process()
+        pkgbuild.executableURL = URL(fileURLWithPath: "/usr/bin/pkgbuild")
+        pkgbuild.arguments = ["--nopayload", "--identifier", "com.voltguard.test.unsigned", "--version", "1.0", unsignedURL.path]
+        let pipe = Pipe()
+        pkgbuild.standardOutput = pipe
+        pkgbuild.standardError = pipe
+        try pkgbuild.run()
+        let buildOut = String(decoding: (try? pipe.fileHandleForReading.readToEnd()) ?? Data(), as: UTF8.self)
+        pkgbuild.waitUntilExit()
+        XCTAssertEqual(pkgbuild.terminationStatus, 0, "pkgbuild failed: \(buildOut)")
+
+        XCTAssertEqual(
+            try UpdatePackage.verifyPackageSignature(at: unsignedURL, policy: .allowUnsignedIfUnpinned),
+            .unsigned
+        )
+        XCTAssertThrowsError(
+            try UpdatePackage.verifyPackageSignature(at: unsignedURL, policy: .requireTeamID("AB12CD34EF"))
+        ) { error in
+            XCTAssertEqual(error as? PackageVerificationError, .unsignedPackage)
+        }
+
+        let corruptURL = dir.appendingPathComponent("corrupt.pkg")
+        try Data("not a xar archive\n".utf8).write(to: corruptURL)
+        XCTAssertThrowsError(
+            try UpdatePackage.verifyPackageSignature(at: corruptURL, policy: .allowUnsignedIfUnpinned)
+        ) { error in
+            guard case .some(.signatureCheckFailed) = error as? PackageVerificationError else {
+                return XCTFail("Expected signatureCheckFailed for corrupt pkg, got \(error)")
+            }
+        }
+
+        let fullData = try Data(contentsOf: unsignedURL)
+        let truncatedURL = dir.appendingPathComponent("truncated.pkg")
+        try fullData.prefix(64).write(to: truncatedURL)
+        XCTAssertThrowsError(
+            try UpdatePackage.verifyPackageSignature(at: truncatedURL, policy: .allowUnsignedIfUnpinned)
+        ) { error in
+            guard case .some(.signatureCheckFailed) = error as? PackageVerificationError else {
+                return XCTFail("Expected signatureCheckFailed for truncated pkg, got \(error)")
+            }
+        }
+
+        let missingURL = dir.appendingPathComponent("missing.pkg")
+        XCTAssertThrowsError(
+            try UpdatePackage.verifyPackageSignature(at: missingURL, policy: .allowUnsignedIfUnpinned)
+        ) { error in
+            guard case .some(.signatureCheckFailed) = error as? PackageVerificationError else {
+                return XCTFail("Expected signatureCheckFailed for missing pkg, got \(error)")
+            }
         }
     }
 
@@ -189,6 +280,40 @@ final class UpdateCheckerAndPackageTests: XCTestCase {
         XCTAssertEqual(UpdatePackage.defaultSignaturePolicy(pinnedTeamID: nil), .allowUnsignedIfUnpinned)
         XCTAssertEqual(UpdatePackage.defaultSignaturePolicy(pinnedTeamID: ""), .allowUnsignedIfUnpinned)
         XCTAssertEqual(UpdatePackage.defaultSignaturePolicy(pinnedTeamID: "AB12CD34EF"), .requireTeamID("AB12CD34EF"))
+    }
+
+    func testCurrentInstallationTeamIDReturnsNilForUnsignedOrMissingCode() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vg-teamid-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let missingCLI = dir.appendingPathComponent("voltguard")
+        let missingApp = dir.appendingPathComponent("VoltGuard.app")
+        XCTAssertNil(UpdatePackage.currentInstallationTeamID(currentCodeURL: missingCLI, installedAppURL: missingApp))
+    }
+
+    func testDownloadAllowReinstallStillRejectsInvalidURLAndTag() async {
+        let baseRelease = URL(string: "https://github.com/cooperweston/VoltGuard/releases/tag/v1.3.0")!
+        let badReinstall = ReleaseUpdateInfo(
+            currentVersion: "1.3.0",
+            latestVersion: "1.3.0",
+            tagName: "v1.3.0",
+            releaseURL: baseRelease,
+            tarballURL: nil,
+            pkgURL: URL(string: "https://evil.example/VoltGuard-Intel.pkg")!,
+            checksumsURL: URL(string: "https://github.com/cooperweston/VoltGuard/releases/download/v1.3.0/SHA256SUMS.txt")!,
+            releaseNotes: nil,
+            isUpdateAvailable: false
+        )
+        do {
+            _ = try await UpdatePackage.download(badReinstall, allowReinstall: true)
+            XCTFail("Expected invalidResponse for untrusted URL even with allowReinstall: true")
+        } catch UpdateCheckError.invalidResponse {
+            // Expected
+        } catch {
+            XCTFail("Expected UpdateCheckError.invalidResponse, got \(error)")
+        }
     }
 
     func testUpdateInstallCommandBuilderQuotingAndValidation() throws {
@@ -204,6 +329,9 @@ final class UpdateCheckerAndPackageTests: XCTestCase {
         XCTAssertTrue(script.contains("'/tmp/user'\\''s dir/VoltGuard.pkg'"))
         XCTAssertTrue(script.contains("/usr/bin/shasum -a 256 -c -"))
         XCTAssertTrue(script.contains("/usr/sbin/pkgutil --check-signature"))
+        XCTAssertTrue(script.contains("^[[:space:]]*Status:[[:space:]]*signed"))
+        XCTAssertTrue(script.contains("not trusted|invalid|expired|revoked"))
+        XCTAssertTrue(script.contains("^[[:space:]]*1\\."))
         XCTAssertTrue(script.contains("'(AB12CD34EF)'"))
         XCTAssertTrue(script.contains("/usr/sbin/installer -pkg \"$dir/update.pkg\" -target /"))
 

@@ -521,11 +521,10 @@ private func runUpdate(args: [String]) -> Int32 {
     case .success(let fetched):
         info = fetched
     case .failure(let error):
-        if fromSource && !checkOnly {
-            fputs("Warning: Could not check GitHub Releases (\(error.localizedDescription)); proceeding with --from-source.\n", stderr)
-            return invokeRemoteInstaller(extraArgs: ["--from-source"])
-        }
         fputs("Error checking for updates: \(error.localizedDescription)\n", stderr)
+        if fromSource && !checkOnly {
+            fputs("Hint: To build a specific tag manually, clone https://github.com/\(UpdateChecker.defaultRepo).git --branch <tag> and run `swift build -c release && sudo ./scripts/install.sh --skip-build`.\n", stderr)
+        }
         return 1
     case .none:
         fputs("Error: Update check did not complete.\n", stderr)
@@ -555,61 +554,174 @@ private func runUpdate(args: [String]) -> Int32 {
         return 0
     }
 
-    var installerArgs: [String] = ["--version", info.tagName]
     if fromSource {
-        installerArgs.append("--from-source")
+        return installUpdateFromSourceTag(info, force: force)
     }
-    return invokeRemoteInstaller(extraArgs: installerArgs)
+    return installVerifiedPackage(info, allowReinstall: force)
 }
 
-private func invokeRemoteInstaller(extraArgs: [String]) -> Int32 {
-    let scriptURL = "https://raw.githubusercontent.com/\(UpdateChecker.defaultRepo)/main/scripts/remote-install.sh"
-    let tempScript = FileManager.default.temporaryDirectory
-        .appendingPathComponent("voltguard-remote-install-\(UUID().uuidString).sh")
-    defer {
-        try? FileManager.default.removeItem(at: tempScript)
-    }
-
-    let download = Process()
-    download.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    download.arguments = ["-fsSL", scriptURL, "-o", tempScript.path]
-    download.standardError = FileHandle.standardError
-
-    do {
-        try download.run()
-        download.waitUntilExit()
-    } catch {
-        fputs("Error launching curl to download installer: \(error.localizedDescription)\n", stderr)
-        return 1
-    }
-
-    guard download.terminationStatus == 0 else {
-        fputs("Error: Failed to download VoltGuard installer script (curl exit \(download.terminationStatus)).\n", stderr)
-        return download.terminationStatus
-    }
-
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: tempScript.path),
-          let size = attrs[.size] as? NSNumber,
-          size.intValue > 0 else {
-        fputs("Error: Downloaded installer script is empty.\n", stderr)
-        return 1
-    }
-
+private func runProcessInheritingIO(_ executable: String, arguments: [String], currentDirectoryURL: URL? = nil) -> Int32 {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/bin/bash")
-    process.arguments = [tempScript.path] + extraArgs
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    process.currentDirectoryURL = currentDirectoryURL
     process.standardInput = FileHandle.standardInput
     process.standardOutput = FileHandle.standardOutput
     process.standardError = FileHandle.standardError
-
     do {
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
     } catch {
-        fputs("Error launching installer: \(error.localizedDescription)\n", stderr)
+        fputs("Error launching \(executable): \(error.localizedDescription)\n", stderr)
         return 1
     }
+}
+
+private func installVerifiedPackage(_ info: ReleaseUpdateInfo, allowReinstall: Bool) -> Int32 {
+    print("Downloading and verifying \(info.pkgURL?.lastPathComponent ?? "release package")...")
+
+    let sem = DispatchSemaphore(value: 0)
+    final class DownloadBox: @unchecked Sendable {
+        var result: Result<(data: Data, digest: String), Error>?
+    }
+    let box = DownloadBox()
+    Task {
+        do {
+            let pkg = try await UpdatePackage.download(info, allowReinstall: allowReinstall)
+            box.result = .success(pkg)
+        } catch {
+            box.result = .failure(error)
+        }
+        sem.signal()
+    }
+    sem.wait()
+
+    let package: (data: Data, digest: String)
+    switch box.result {
+    case .success(let downloaded):
+        package = downloaded
+    case .failure(let error):
+        fputs("Error downloading or verifying release package: \(error.localizedDescription)\n", stderr)
+        return 1
+    case .none:
+        fputs("Error: Package download did not complete.\n", stderr)
+        return 1
+    }
+
+    let file = FileManager.default.temporaryDirectory
+        .appendingPathComponent("voltguard-update-\(UUID().uuidString).pkg")
+    do {
+        try package.data.write(to: file, options: .withoutOverwriting)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    } catch {
+        fputs("Error writing temporary package file: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+    defer {
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    let policy = UpdatePackage.defaultSignaturePolicy()
+    let sigStatus: PackageSignatureStatus
+    do {
+        sigStatus = try UpdatePackage.verifyPackageSignature(at: file, policy: policy)
+    } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+
+    switch sigStatus {
+    case .signed(let teamID, let authority):
+        print("Verified signed package: \(authority ?? "unknown authority") (Team ID: \(teamID ?? "none"))")
+    case .unsigned:
+        print("Package is unsigned (allowed because this installation is not pinned to a Developer ID Team ID).")
+    }
+
+    let requiredTeamID: String?
+    if case .requireTeamID(let teamID) = policy {
+        requiredTeamID = teamID
+    } else {
+        requiredTeamID = nil
+    }
+
+    let script: String
+    do {
+        script = try UpdateInstallCommandBuilder.buildPrivilegedInstallScript(
+            sourcePackagePath: file.path,
+            sha256Digest: package.digest,
+            requiredTeamID: requiredTeamID
+        )
+    } catch {
+        fputs("Error preparing install command: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+
+    if geteuid() == 0 {
+        return runProcessInheritingIO("/bin/sh", arguments: ["-c", script])
+    }
+    return runProcessInheritingIO("/usr/bin/sudo", arguments: ["/bin/sh", "-c", script])
+}
+
+private func installUpdateFromSourceTag(_ info: ReleaseUpdateInfo, force: Bool) -> Int32 {
+    guard info.tagName.range(of: #"^v?[0-9][0-9A-Za-z.+-]*$"#, options: .regularExpression) != nil else {
+        fputs("Error: Refusing to clone invalid release tag '\(info.tagName)'.\n", stderr)
+        return 1
+    }
+
+    let policy = UpdatePackage.defaultSignaturePolicy()
+    if case .requireTeamID(let teamID) = policy, !force {
+        fputs("Error: Building from source produces an ad-hoc build without Developer ID Team ID \(teamID) verification.\n", stderr)
+        fputs("Omit --from-source to install the verified release package, or pass --force to override.\n", stderr)
+        return 1
+    }
+
+    guard runProcessInheritingIO("/usr/bin/env", arguments: ["git", "--version"]) == 0,
+          runProcessInheritingIO("/usr/bin/env", arguments: ["swift", "--version"]) == 0 else {
+        fputs("Error: Xcode Command Line Tools (git + swift) are required for --from-source.\n", stderr)
+        fputs("Install them with: xcode-select --install\n", stderr)
+        return 1
+    }
+
+    let workDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("voltguard-src-update-\(UUID().uuidString)", isDirectory: true)
+    let repoDir = workDir.appendingPathComponent("VoltGuard", isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: workDir.path)
+    } catch {
+        fputs("Error creating temporary build directory: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+    defer {
+        try? FileManager.default.removeItem(at: workDir)
+    }
+
+    let repoURL = "https://github.com/\(UpdateChecker.defaultRepo).git"
+    print("Cloning \(repoURL) at release tag \(info.tagName)...")
+    let cloneStatus = runProcessInheritingIO(
+        "/usr/bin/env",
+        arguments: ["git", "clone", "--depth", "1", "--branch", info.tagName, repoURL, repoDir.path]
+    )
+    guard cloneStatus == 0 else {
+        return cloneStatus
+    }
+
+    print("Building VoltGuard release binaries from \(info.tagName)...")
+    let buildStatus = runProcessInheritingIO(
+        "/usr/bin/env",
+        arguments: ["swift", "build", "-c", "release"],
+        currentDirectoryURL: repoDir
+    )
+    guard buildStatus == 0 else {
+        return buildStatus
+    }
+
+    let installScript = repoDir.appendingPathComponent("scripts/install.sh").path
+    if geteuid() == 0 {
+        return runProcessInheritingIO(installScript, arguments: ["--skip-build"])
+    }
+    return runProcessInheritingIO("/usr/bin/sudo", arguments: [installScript, "--skip-build"])
 }
 
 private func runReset() -> Int32 {

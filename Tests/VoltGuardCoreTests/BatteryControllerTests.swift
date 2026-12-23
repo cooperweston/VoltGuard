@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 import XCTest
 @testable import VoltGuardCore
 
@@ -159,11 +160,20 @@ final class BatteryControllerTests: XCTestCase {
             dischargeTargetUI: 50 // even if discharging with CH0J, heat protection must clear CH0J
         )
 
-        // Trips at >= 40.0°C
-        let hot = controller.evaluate(
-            telemetry: makeTelemetry(uiSoc: 70, temperatureC: 40.5, externalConnected: true),
+        let belowLimit = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 70, temperatureC: 39.9),
             config: config,
             state: ControllerRuntimeState(),
+            ch0jCapability: .supported
+        )
+        XCTAssertEqual(belowLimit.mode, .discharging)
+        XCTAssertTrue(belowLimit.targetCh0j)
+
+        // Trips at exactly 40.0°C
+        let hot = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 70, temperatureC: 40.0),
+            config: config,
+            state: belowLimit.updatedState,
             ch0jCapability: .supported
         )
         XCTAssertTrue(hot.updatedState.heatPaused)
@@ -201,6 +211,7 @@ final class BatteryControllerTests: XCTestCase {
         let config = VoltGuardConfig(
             enabled: true,
             chargeLimitUI: 80,
+            sailingModeEnabled: false,
             topUpActive: true,
             preventSleepDuringActiveOps: true
         )
@@ -231,15 +242,28 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertTrue(fullOnAC.updatedConfig.topUpActive)
         XCTAssertTrue(fullOnAC.statusNote.contains("Top Up complete (100%)"))
 
-        // Unplugged at >= 98%: auto-clears topUpActive and restores normal limit
-        let unplugged = controller.evaluate(
-            telemetry: makeTelemetry(uiSoc: 99, externalConnected: false, isCharging: false),
+        let paused = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 97, externalConnected: false),
             config: config,
-            state: fullOnAC.updatedState,
+            state: charging.updatedState,
             ch0jCapability: .restrictedByOS
         )
-        XCTAssertFalse(unplugged.updatedConfig.topUpActive)
-        XCTAssertEqual(unplugged.mode, .onBattery)
+        XCTAssertTrue(paused.updatedConfig.topUpActive)
+        XCTAssertFalse(paused.preventSleep)
+
+        // At or above 98%, unplugging restores the normal limit.
+        for soc in [98, 99] {
+            let unplugged = controller.evaluate(
+                telemetry: makeTelemetry(uiSoc: soc, externalConnected: false),
+                config: config,
+                state: fullOnAC.updatedState,
+                ch0jCapability: .restrictedByOS
+            )
+            XCTAssertFalse(unplugged.updatedConfig.topUpActive, "Unplugged at \(soc)%")
+            XCTAssertNil(unplugged.updatedState.topUpReachedFullAt)
+            XCTAssertEqual(unplugged.targetBclm, 77)
+            XCTAssertEqual(unplugged.mode, .onBattery)
+        }
     }
 
     // MARK: - Pause Charging Now
@@ -549,14 +573,16 @@ final class BatteryControllerTests: XCTestCase {
     // MARK: - Live BatteryReader Sanity Check
 
     func testLiveBatteryReaderSanityCheck() throws {
+        let battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        try XCTSkipIf(battery == IO_OBJECT_NULL, "No AppleSmartBattery service on this host.")
+        defer { IOObjectRelease(battery) }
+
         let reader = BatteryReader()
         let smc = try? SMCClient()
         let telemetry = reader.readTelemetry(smc: smc, ch0jCapability: .unknown)
 
-        try XCTSkipUnless(
-            telemetry.hasSocReading && telemetry.designCapacityMah > 0,
-            "No physical AppleSmartBattery present on this host (e.g. desktop Mac or CI VM)."
-        )
+        XCTAssertTrue(telemetry.isSampleValid)
+        XCTAssertTrue(telemetry.hasSocReading)
 
         // Temperature MUST be in realistic Celsius range (10...90°C), never raw deci-Kelvin (300+ K)
         XCTAssertGreaterThanOrEqual(telemetry.temperatureC, 10.0)
@@ -572,6 +598,8 @@ final class BatteryControllerTests: XCTestCase {
             ch0jCapability: .unknown,
             strategy: .fast(knownBclm: telemetry.smcBclm, knownCh0j: nil, cachedThermistors: telemetry.thermistorTempsC)
         )
+        XCTAssertTrue(fastTelemetry.isSampleValid)
+        XCTAssertTrue(fastTelemetry.hasSocReading)
         XCTAssertEqual(fastTelemetry.uiSoc, telemetry.uiSoc)
         XCTAssertGreaterThan(fastTelemetry.voltageMv, 0)
         XCTAssertGreaterThanOrEqual(fastTelemetry.temperatureC, 10.0)
@@ -748,6 +776,40 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertFalse(d2.targetCh0j)
     }
 
+    func testCalibrationCutoffRequiresValidSampleAndExternalPower() {
+        let config = VoltGuardConfig(calibration: CalibrationState(phase: .dischargingTo15))
+        let sample = makeTelemetry(uiSoc: 50)
+        func evaluate(_ telemetry: BatteryTelemetry) -> ControllerDecision {
+            controller.evaluate(
+                telemetry: telemetry,
+                config: config,
+                state: ControllerRuntimeState(),
+                ch0jCapability: .supported
+            )
+        }
+
+        let active = evaluate(sample)
+        XCTAssertTrue(active.targetCh0j)
+        XCTAssertTrue(active.preventSleep)
+        XCTAssertFalse(active.updatedConfig.calibration.needsManualUnplug)
+
+        var invalid = sample
+        invalid.isSampleValid = false
+        var missingSoc = sample
+        missingSoc.hasSocReading = false
+        for telemetry in [invalid, missingSoc] {
+            let held = evaluate(telemetry)
+            XCTAssertEqual(held.updatedConfig.calibration.phase, .dischargingTo15)
+            XCTAssertFalse(held.targetCh0j)
+            XCTAssertFalse(held.preventSleep)
+        }
+
+        XCTAssertFalse(evaluate(makeTelemetry(uiSoc: 50, externalConnected: false)).targetCh0j)
+        let atFloor = evaluate(makeTelemetry(uiSoc: 15))
+        XCTAssertFalse(atFloor.targetCh0j)
+        XCTAssertEqual(atFloor.updatedConfig.calibration.phase, .holdingAt15)
+    }
+
     func testCalibrationUnpluggedNeedsManualPlugInAndEmergencyAbort() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         let config = VoltGuardConfig(
@@ -761,29 +823,34 @@ final class BatteryControllerTests: XCTestCase {
             preventSleepDuringActiveOps: true
         )
 
-        // Unplugged at 14% after hold time elapsed -> must NOT advance to rechargingTo100, must set needsManualPlugIn and NOT preventSleep
-        let unplugged14 = controller.evaluate(
-            telemetry: makeTelemetry(uiSoc: 14, externalConnected: false),
+        // Just above the emergency threshold, wait for power even after the hold time.
+        let unplugged = controller.evaluate(
+            telemetry: makeTelemetry(uiSoc: 9, externalConnected: false),
             config: config,
             state: ControllerRuntimeState(),
             ch0jCapability: .restrictedByOS,
             now: t0.addingTimeInterval(900)
         )
-        XCTAssertEqual(unplugged14.updatedConfig.calibration.phase, .holdingAt15)
-        XCTAssertTrue(unplugged14.updatedConfig.calibration.needsManualPlugIn)
-        XCTAssertFalse(unplugged14.preventSleep)
+        XCTAssertEqual(unplugged.updatedConfig.calibration.phase, .holdingAt15)
+        XCTAssertTrue(unplugged.updatedConfig.calibration.needsManualPlugIn)
+        XCTAssertFalse(unplugged.preventSleep)
 
         // Emergency low-battery abort at <= 8% unplugged -> cancels calibration cleanly
-        let critical7 = controller.evaluate(
-            telemetry: makeTelemetry(uiSoc: 7, externalConnected: false),
-            config: unplugged14.updatedConfig,
-            state: unplugged14.updatedState,
-            ch0jCapability: .restrictedByOS,
-            now: t0.addingTimeInterval(1200)
-        )
-        XCTAssertFalse(critical7.updatedConfig.calibration.isActive)
-        XCTAssertEqual(critical7.updatedConfig.calibration.phase, .idle)
-        XCTAssertFalse(critical7.preventSleep)
+        let abortTime = t0.addingTimeInterval(1200)
+        for soc in [8, 7] {
+            let critical = controller.evaluate(
+                telemetry: makeTelemetry(uiSoc: soc, externalConnected: false),
+                config: unplugged.updatedConfig,
+                state: unplugged.updatedState,
+                ch0jCapability: .restrictedByOS,
+                now: abortTime
+            )
+            XCTAssertEqual(critical.updatedConfig.calibration.phase, .idle, "Unplugged at \(soc)%")
+            XCTAssertEqual(critical.updatedState.lastCalibrationOutcome, .emergencyAborted)
+            XCTAssertEqual(critical.updatedState.lastCalibrationEndedAt, abortTime)
+            XCTAssertFalse(critical.targetCh0j)
+            XCTAssertFalse(critical.preventSleep)
+        }
 
         // Respects preventSleepDuringActiveOps = false during calibration
         var allowSleepCfg = config
@@ -1413,6 +1480,38 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertEqual(invalidDecision.mode, .sailing)
     }
 
+    func testSharedMemoryRejectsExpiredStatusAndStaleSMCIndependently() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voltguard-age-\(UUID().uuidString).shm").path
+        let writer = try XCTUnwrap(SharedMemoryWriter(path: path))
+        defer { writer.close(unlinkFile: true) }
+        let reader = SharedMemoryReader(path: path)
+        defer { reader.close() }
+
+        let status = DaemonStatus(daemonPid: getpid())
+        let json = VoltGuardCodec.encodeStatus(status)
+        func publish(updatedAt: UInt64, lastFullSMC: UInt64) {
+            writer.publish(
+                status: status, encodedStatusJSON: json, startedAtUptimeNs: 1,
+                updatedAtUptimeNs: updatedAt, lastFullSMCUptimeNs: lastFullSMC,
+                lastPowerUptimeNs: updatedAt
+            )
+        }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        let ttl: UInt64 = 5_000_000_000
+        publish(updatedAt: 1, lastFullSMC: 1)
+        XCTAssertNotNil(reader.readStatus())
+        XCTAssertNil(reader.readStatus(maxAgeNs: ttl))
+
+        publish(updatedAt: now, lastFullSMC: 1)
+        XCTAssertNotNil(reader.readStatus(maxAgeNs: ttl))
+        XCTAssertNil(reader.readStatus(maxAgeNs: ttl, requireFreshFullSMC: true, fullSMCTTLNs: ttl))
+
+        publish(updatedAt: now, lastFullSMC: now)
+        XCTAssertNotNil(reader.readStatus(maxAgeNs: ttl, requireFreshFullSMC: true, fullSMCTTLNs: ttl))
+    }
+
     func testSharedMemorySeqLockRoundTripAndConcurrentReads() throws {
         let shmPath = FileManager.default.temporaryDirectory
             .appendingPathComponent("voltguard-test-\(UUID().uuidString).shm").path
@@ -1488,6 +1587,7 @@ final class BatteryControllerTests: XCTestCase {
 
         // 3. Concurrent writer + reader tear-free stress test
         let writeGroup = DispatchGroup()
+        let firstPublished = DispatchSemaphore(value: 0)
         writeGroup.enter()
         DispatchQueue.global(qos: .userInteractive).async {
             defer { writeGroup.leave() }
@@ -1506,16 +1606,24 @@ final class BatteryControllerTests: XCTestCase {
                     lastFullSMCUptimeNs: t,
                     lastPowerUptimeNs: t
                 )
+                if i == 1 { firstPublished.signal() }
             }
         }
+        firstPublished.wait()
+        var successfulReads = 0
         for _ in 0..<500 {
             if let (snap, st) = reader.readStatus(maxAgeNs: 5_000_000_000) {
+                successfulReads += 1
                 XCTAssertEqual(snap.configRevision, st.configRevision)
                 XCTAssertEqual(snap.uiSoc, st.telemetry.uiSoc)
                 XCTAssertEqual(snap.targetBclm, st.targetBclm)
             }
         }
         writeGroup.wait()
+        XCTAssertGreaterThan(successfulReads, 0, "No snapshots were checked for consistency")
+        let final = try XCTUnwrap(reader.readStatus(maxAgeNs: 5_000_000_000))
+        XCTAssertEqual(final.snapshot.configRevision, 500)
+        XCTAssertEqual(final.status.configRevision, 500)
 
         // 4. Clean shutdown sets daemonPid = 0 & jsonLength = 0 and unlinks the old inode
         writer.close(unlinkFile: true)
@@ -1949,6 +2057,36 @@ final class BatteryControllerTests: XCTestCase {
             XCTAssertEqual(actual, 40)
         }
         XCTAssertNoThrow(try SMCClient.validateResult(key: "BCLM", kr: kIOReturnSuccess, result: 0, outSize: 80))
+    }
+
+    func testSMCResultDistinguishesSuccessFromPermissionAndDeviceErrors() {
+        func validate(_ result: UInt8, kr: kern_return_t = kIOReturnSuccess) throws {
+            try SMCClient.validateResult(key: "CH0J", kr: kr, result: result, outSize: 80)
+        }
+
+        XCTAssertNoThrow(try validate(0))
+        for kr in [kIOReturnNotPrivileged, kIOReturnNotPermitted] {
+            XCTAssertThrowsError(try validate(0, kr: kr)) { error in
+                guard case SMCError.notPrivileged = error else {
+                    return XCTFail("Expected permission denial for \(kr), got \(error)")
+                }
+            }
+        }
+        XCTAssertThrowsError(try validate(0x85)) { error in
+            guard case SMCError.notPrivileged = error else {
+                return XCTFail("Expected a non-writable key, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try validate(0x84)) { error in
+            guard case SMCError.keyNotFound("CH0J") = error else {
+                return XCTFail("Expected a missing CH0J key, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try validate(0x01)) { error in
+            guard case SMCError.smcFailure("CH0J", kIOReturnSuccess, 0x01) = error else {
+                return XCTFail("Expected the original SMC failure, got \(error)")
+            }
+        }
     }
 
     func testSharedMemoryWriterEnforcesExclusiveOwnership() {

@@ -40,12 +40,8 @@ struct SettingsWindowView: View {
             )
         case .charging:
             ControlsTabView(model: viewModel.configModel, viewModel: viewModel)
-        case .schedules:
-            SchedulesTabView(model: viewModel.configModel, viewModel: viewModel)
         case .batteryDetails:
             TelemetryTabView(model: viewModel.telemetryModel, viewModel: viewModel)
-        case .maintenance:
-            MaintenanceSettingsView(model: viewModel.configModel, viewModel: viewModel)
         case .advanced:
             AdvancedSettingsView(
                 configModel: viewModel.configModel,

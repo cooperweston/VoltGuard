@@ -109,6 +109,45 @@ struct PopoverOfflineSection: View {
     }
 }
 
+struct PopoverActiveDischargeBanner: View {
+    @ObservedObject var model: ConfigDisplayModel
+    let viewModel: VoltGuardViewModel
+
+    var body: some View {
+        if let target = model.config.dischargeTargetUI, !model.config.calibration.isActive {
+            let waitingForUnplug = model.mode == .dischargingManualNeeded
+            AppleGroupSurface(padding: 10, tint: waitingForUnplug ? VoltGuardColors.amber : nil) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: waitingForUnplug ? "powerplug.portrait.fill" : "arrow.down.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(waitingForUnplug ? VoltGuardColors.amber : .accentColor)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(waitingForUnplug ? "Waiting for power adapter to be unplugged" : "Discharging to \(target)%")
+                            .font(.caption.weight(.semibold))
+                        Text(waitingForUnplug
+                             ? "Disconnect power to discharge from \(model.uiSoc)% to \(target)%."
+                             : "Currently at \(model.uiSoc)%. VoltGuard will notify you at \(target)%.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Stop") {
+                        viewModel.stopDischarge()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!model.isConnected)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+        }
+    }
+}
+
 struct PopoverManualDischargeBanner: View {
     @ObservedObject var headerModel: HeaderDisplayModel
     let viewModel: VoltGuardViewModel

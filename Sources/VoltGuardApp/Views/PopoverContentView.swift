@@ -148,6 +148,8 @@ struct PopoverContentView: View {
 
             PopoverManualDischargeBanner(headerModel: viewModel.headerModel, viewModel: viewModel)
 
+            PopoverActiveDischargeBanner(model: configModel, viewModel: viewModel)
+
             if configModel.config.calibration.isActive {
                 activeCalibrationCard(configModel.config.calibration)
                     .padding(.horizontal, 14)
@@ -478,9 +480,7 @@ struct PopoverContentView: View {
     }
 
     private var footerRows: some View {
-        let enabledSchedules = configModel.config.schedules.filter(\.enabled).count
-
-        return VStack(spacing: 1) {
+        VStack(spacing: 1) {
             Button {
                 viewModel.openSettings(section: .batteryDetails)
             } label: {
@@ -488,27 +488,6 @@ struct PopoverContentView: View {
                     Text("Battery Details…")
                         .font(.callout)
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(VoltGuardColors.mutedText)
-                        .accessibilityHidden(true)
-                }
-            }
-            .buttonStyle(PopoverMenuRowButtonStyle())
-
-            Button {
-                viewModel.openSettings(section: .schedules)
-            } label: {
-                HStack {
-                    Text("Schedules…")
-                        .font(.callout)
-                    Spacer()
-                    if enabledSchedules > 0 {
-                        Text("\(enabledSchedules) active")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(VoltGuardColors.mutedText)

@@ -6,16 +6,42 @@ struct AdvancedSettingsView: View {
     @ObservedObject var telemetryModel: TelemetryDisplayModel
     let viewModel: VoltGuardViewModel
 
+    @State private var selectedSubSection: AdvancedSubSection = .hardware
     @State private var showResetConfirmation = false
 
     private var s: TelemetryDisplayModel.Snapshot { telemetryModel.snapshot }
     private var t: BatteryTelemetry { s.telemetry }
 
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("Advanced section", selection: $selectedSubSection) {
+                ForEach(AdvancedSubSection.allCases) { section in
+                    Text(section.rawValue).tag(section)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            switch selectedSubSection {
+            case .hardware:
+                hardwareForm
+            case .schedules:
+                SchedulesTabView(model: configModel, viewModel: viewModel)
+            case .maintenance:
+                MaintenanceSettingsView(model: configModel, viewModel: viewModel)
+            }
+        }
+    }
+
+    private var hardwareForm: some View {
         let cfg = configModel.config
         let previewBclm = cfg.effectiveHardwareLimitForTarget
 
-        Form {
+        return Form {
             if s.chargeControlBackend.usesHardwareOffset {
                 Section {
                     LabeledContent("Hardware offset") {

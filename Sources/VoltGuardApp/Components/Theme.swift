@@ -5,9 +5,7 @@ import VoltGuardCore
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case general = "General"
     case charging = "Charging"
-    case schedules = "Schedules"
     case batteryDetails = "Battery Details"
-    case maintenance = "Maintenance"
     case advanced = "Advanced"
 
     var id: String { rawValue }
@@ -16,12 +14,18 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .general: return "gearshape"
         case .charging: return "bolt.batteryblock"
-        case .schedules: return "calendar.badge.clock"
         case .batteryDetails: return "battery.100percent"
-        case .maintenance: return "wrench.and.screwdriver"
         case .advanced: return "cpu"
         }
     }
+}
+
+enum AdvancedSubSection: String, CaseIterable, Identifiable, Hashable {
+    case hardware = "Hardware & Diagnostics"
+    case schedules = "Schedules"
+    case maintenance = "Calibration & Discharge"
+
+    var id: String { rawValue }
 }
 
 enum MenuBarPowerMetric: String, CaseIterable, Identifiable {

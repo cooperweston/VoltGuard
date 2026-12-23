@@ -5,14 +5,7 @@ struct ChargeLimitCardView: View {
     @ObservedObject var model: ConfigDisplayModel
     let viewModel: VoltGuardViewModel
 
-    @State private var showDischargeAssistant = false
-    @State private var dischargeTarget: Int = 50
-
     private let presets = [60, 75, 80, 90, 100]
-
-    private var isDischargeActive: Bool {
-        model.config.dischargeTargetUI != nil
-    }
 
     private var isCalibrationActive: Bool {
         model.config.calibration.isActive
@@ -20,17 +13,6 @@ struct ChargeLimitCardView: View {
 
     private var controlsDisabled: Bool {
         !model.isConnected || !model.config.enabled || isCalibrationActive
-    }
-
-    private var maxValidDischargeTarget: Int {
-        max(
-            VoltGuardConfig.Limits.dischargeTargetRange.lowerBound,
-            min(VoltGuardConfig.Limits.dischargeTargetRange.upperBound, model.uiSoc - 1)
-        )
-    }
-
-    private var canStartDischarge: Bool {
-        !controlsDisabled && model.uiSoc > VoltGuardConfig.Limits.dischargeTargetRange.lowerBound
     }
 
     var body: some View {
@@ -133,30 +115,6 @@ struct ChargeLimitCardView: View {
                 .accessibilityValue(model.config.topUpActive ? "On" : "Off")
                 .accessibilityAddTraits(model.config.topUpActive ? .isSelected : [])
                 .help(model.config.topUpActive ? "Cancel Top Up and restore limit" : "Temporarily charge to 100%")
-
-                Button {
-                    if isDischargeActive {
-                        viewModel.stopDischarge()
-                        showDischargeAssistant = false
-                    } else {
-                        let suggested = max(
-                            VoltGuardConfig.Limits.dischargeTargetRange.lowerBound,
-                            min(maxValidDischargeTarget, model.uiSoc - 10)
-                        )
-                        dischargeTarget = suggested
-                        showDischargeAssistant.toggle()
-                    }
-                } label: {
-                    Label(
-                        isDischargeActive ? "Stop" : "Discharge…",
-                        systemImage: "arrow.down.circle"
-                    )
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                }
-                .buttonStyle(AppleModuleButtonStyle(isActive: isDischargeActive || showDischargeAssistant, activeTint: .accentColor))
-                .disabled(isDischargeActive ? !model.isConnected : !canStartDischarge)
-                .accessibilityAddTraits((isDischargeActive || showDischargeAssistant) ? .isSelected : [])
             }
 
             if isCalibrationActive {
@@ -169,94 +127,6 @@ struct ChargeLimitCardView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Guided Forced / Manual Discharge Assistant
-            if (showDischargeAssistant || isDischargeActive) && !isCalibrationActive {
-                dischargeAssistantSurface
-            }
-        }
-        .onChange(of: model.uiSoc) { _, _ in
-            if dischargeTarget > maxValidDischargeTarget || dischargeTarget < VoltGuardConfig.Limits.dischargeTargetRange.lowerBound {
-                dischargeTarget = max(
-                    VoltGuardConfig.Limits.dischargeTargetRange.lowerBound,
-                    min(maxValidDischargeTarget, model.uiSoc - 10)
-                )
-            }
-        }
-    }
-
-    private var dischargeAssistantSurface: some View {
-        let isRestricted = model.ch0jCapability == .restrictedByOS
-        let isNotPresent = model.ch0jCapability == .notPresent
-        let manualOnly = isRestricted || isNotPresent
-        let waitingForUnplug = model.mode == .dischargingManualNeeded
-
-        return AppleGroupSurface(padding: 10, tint: waitingForUnplug ? VoltGuardColors.amber : nil) {
-            VStack(alignment: .leading, spacing: 8) {
-                if isDischargeActive {
-                    let target = model.config.dischargeTargetUI ?? dischargeTarget
-                    HStack(alignment: .center, spacing: 6) {
-                        Image(systemName: waitingForUnplug ? "powerplug.portrait.fill" : "arrow.down.circle.fill")
-                            .font(.callout)
-                            .foregroundStyle(waitingForUnplug ? VoltGuardColors.amber : .accentColor)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(waitingForUnplug ? "Waiting for power adapter to be unplugged" : "Discharging to \(target)%")
-                                .font(.caption.weight(.semibold))
-                            Text(waitingForUnplug
-                                 ? "Disconnect power to discharge from \(model.uiSoc)% to \(target)%."
-                                 : "Currently at \(model.uiSoc)%. VoltGuard will notify you at \(target)%.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 4)
-                        Button("Stop") {
-                            viewModel.stopDischarge()
-                            showDischargeAssistant = false
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                } else {
-                    HStack(spacing: 8) {
-                        Text("Target charge")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Stepper(
-                            "\(dischargeTarget)%",
-                            value: $dischargeTarget,
-                            in: VoltGuardConfig.Limits.dischargeTargetRange.lowerBound...maxValidDischargeTarget,
-                            step: 5
-                        )
-                        .font(.caption.weight(.semibold))
-                        .monospacedDigit()
-                        .disabled(!canStartDischarge)
-                        .accessibilityLabel("Discharge target percentage")
-                        .accessibilityValue("\(dischargeTarget) percent")
-
-                        Button("Start") {
-                            viewModel.startDischarge(target: dischargeTarget)
-                            showDischargeAssistant = false
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!canStartDischarge || dischargeTarget >= model.uiSoc)
-                    }
-
-                    if manualOnly {
-                        let keyName = model.adapterCutoffKey?.rawValue ?? "AC cutoff"
-                        Text(isNotPresent
-                             ? "Automatic power cutoff is unavailable on this Mac. After starting, unplug your adapter until the battery reaches \(dischargeTarget)%."
-                             : "macOS restricts automatic power cutoff (\(keyName)) on this Mac. After starting, unplug your adapter until the battery reaches \(dischargeTarget)%.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
             }
         }
     }

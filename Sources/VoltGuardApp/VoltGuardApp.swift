@@ -283,10 +283,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         detailsItem.target = self
         menu.addItem(detailsItem)
 
-        let schedulesItem = NSMenuItem(title: "Schedules…", action: #selector(contextOpenSchedules), keyEquivalent: "")
-        schedulesItem.target = self
-        menu.addItem(schedulesItem)
-
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -316,10 +312,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func contextOpenBatteryDetails() {
         settingsWindowController.show(section: .batteryDetails)
-    }
-
-    @objc private func contextOpenSchedules() {
-        settingsWindowController.show(section: .schedules)
     }
 
     @objc private func contextQuit() {

@@ -8,6 +8,7 @@ struct MaintenanceSettingsView: View {
     @State private var selectedHoldMinutes: Int = 30
     @State private var showCalibrationConfirmation = false
     @State private var showCancelCalibrationConfirmation = false
+    @State private var showDischargeConfirmation = false
     @State private var dischargeTarget: Int = 50
 
     private let holdOptions = [15, 30, 60]
@@ -143,11 +144,22 @@ struct MaintenanceSettingsView: View {
                     }
 
                     LabeledContent("Begin discharge") {
-                        Button("Start Discharge") {
-                            viewModel.startDischarge(target: dischargeTarget)
+                        Button("Start Discharge…") {
+                            showDischargeConfirmation = true
                         }
                         .disabled(!model.isConnected || !model.config.enabled || model.config.calibration.isActive || dischargeTarget >= model.uiSoc)
                     }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(VoltGuardColors.amber)
+                            .accessibilityHidden(true)
+                        Text("Deep discharges add battery cycle wear. Hardware AC cutoff in clamshell mode may trigger immediate sleep; VoltGuard clears AC cutoff before sleep.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
                 }
             } header: {
                 Text("Discharge to Target")
@@ -185,6 +197,21 @@ struct MaintenanceSettingsView: View {
                 ? " You will need to unplug your power adapter during Step 3 and reconnect it at 15%."
                 : ""
             Text("This 6-step cycle charges to 100%, discharges to 15%, and recharges to 100%, including \(totalHoldMins) minutes of total hold time.\(unplugNote) Idle sleep prevention follows your Power & Sleep setting.")
+        }
+        .confirmationDialog(
+            "Start Forced Discharge?",
+            isPresented: $showDischargeConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Start Discharge", role: .destructive) {
+                viewModel.startDischarge(target: dischargeTarget)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let unplugNote = ch0jRestricted
+                ? " You will need to unplug your power adapter until the battery reaches \(dischargeTarget)%."
+                : " In clamshell mode, hardware AC cutoff may trigger immediate sleep; VoltGuard clears AC cutoff before sleep."
+            Text("Discharging from \(model.uiSoc)% to \(dischargeTarget)% adds battery cycle wear.\(unplugNote)")
         }
         .confirmationDialog(
             "Cancel Battery Calibration?",

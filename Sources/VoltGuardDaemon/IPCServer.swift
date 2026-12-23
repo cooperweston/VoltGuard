@@ -301,9 +301,7 @@ final class IPCServer: @unchecked Sendable {
                     conn.readBuffer.append(buffer.baseAddress!, count: n)
                     // Extract complete newline-delimited frames incrementally so coalesced frames
                     // are processed cleanly and buffer size is bounded per frame.
-                    while let nlIndex = conn.readBuffer.firstIndex(of: 0x0A) {
-                        let lineData = Data(conn.readBuffer[conn.readBuffer.startIndex..<nlIndex])
-                        conn.readBuffer.removeSubrange(conn.readBuffer.startIndex...nlIndex)
+                    while let lineData = conn.readBuffer.popNewlineFrame() {
                         if !lineData.isEmpty {
                             if !processLine(lineData, conn: conn) {
                                 shouldClose = true
@@ -330,9 +328,7 @@ final class IPCServer: @unchecked Sendable {
 
         if !shouldClose && hitEOF {
             // Drain any remaining complete newline-delimited frames first, then at most one trailing fragment
-            while let nlIndex = conn.readBuffer.firstIndex(of: 0x0A) {
-                let lineData = Data(conn.readBuffer[conn.readBuffer.startIndex..<nlIndex])
-                conn.readBuffer.removeSubrange(conn.readBuffer.startIndex...nlIndex)
+            while let lineData = conn.readBuffer.popNewlineFrame() {
                 if !lineData.isEmpty {
                     if !processLine(lineData, conn: conn) {
                         shouldClose = true
@@ -403,7 +399,7 @@ final class IPCServer: @unchecked Sendable {
                 return Darwin.write(conn.fd, base, conn.writeBuffer.count)
             }
             if n > 0 {
-                conn.writeBuffer.removeFirst(n)
+                conn.writeBuffer.consumeLeadingBytes(n)
             } else if n < 0 {
                 let err = errno
                 if err == EINTR { continue }

@@ -2008,4 +2008,38 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertEqual(decodedFoundation.status?.telemetry.temperatureIsFresh, false)
         XCTAssertEqual(decodedFoundation.status?.lastPersistenceError, "Disk full")
     }
+
+    func testIPCBufferDrainResetsStartIndexAndCompactsPartialSlices() {
+        // 1. Repeated full writeBuffer drains must reset startIndex to 0 rather than marching forward.
+        var writeBuffer = Data()
+        let responsePayload = Data(repeating: 0x41, count: 1500)
+        for _ in 0..<2000 {
+            writeBuffer.append(responsePayload)
+            writeBuffer.consumeLeadingBytes(responsePayload.count)
+        }
+        XCTAssertTrue(writeBuffer.isEmpty)
+        XCTAssertEqual(writeBuffer.startIndex, 0)
+
+        // 2. Repeated newline-delimited readBuffer pops must reset startIndex to 0 when drained.
+        var readBuffer = Data()
+        let linePayload = Data("{\"getStatus\":{}}\n".utf8)
+        for _ in 0..<2000 {
+            readBuffer.append(linePayload)
+            let frame = readBuffer.popNewlineFrame()
+            XCTAssertEqual(frame, Data("{\"getStatus\":{}}".utf8))
+        }
+        XCTAssertTrue(readBuffer.isEmpty)
+        XCTAssertEqual(readBuffer.startIndex, 0)
+
+        // 3. Pipelined traffic where a trailing partial fragment keeps the buffer non-empty must compact.
+        var pipelined = Data("{\"seq\":0}".utf8)
+        let suffixAndNext = Data("\n{\"seq\":1}".utf8)
+        for _ in 0..<1000 {
+            pipelined.append(suffixAndNext)
+            let frame = pipelined.popNewlineFrame()
+            XCTAssertNotNil(frame)
+            XCTAssertLessThan(pipelined.startIndex, 4096)
+        }
+        XCTAssertEqual(String(data: pipelined, encoding: .utf8), "{\"seq\":1}")
+    }
 }

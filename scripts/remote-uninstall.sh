@@ -12,6 +12,11 @@ for arg in "$@"; do
             echo "Usage: curl -fsSL ${REPO_RAW}/scripts/remote-uninstall.sh | bash [-s -- --purge-config]"
             exit 0
             ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Usage: curl -fsSL ${REPO_RAW}/scripts/remote-uninstall.sh | bash [-s -- --purge-config]" >&2
+            exit 2
+            ;;
     esac
 done
 

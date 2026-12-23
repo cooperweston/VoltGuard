@@ -39,9 +39,6 @@ REAL_HOME=""
 if [[ -n "${REAL_USER}" && "${REAL_USER}" != "root" ]]; then
     REAL_UID="$(id -u "${REAL_USER}")"
     REAL_HOME="$(dscl . -read "/Users/${REAL_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    if [[ -z "${REAL_HOME}" ]]; then
-        REAL_HOME="$(eval echo "~${REAL_USER}")"
-    fi
 fi
 
 echo "==> VoltGuard Uninstaller"
@@ -90,6 +87,7 @@ fi
 rm -f /usr/local/bin/voltguard
 rm -rf /Applications/VoltGuard.app
 rm -f /var/run/voltguard.sock
+# Clean up legacy shared-memory file from v1.3.0 and earlier
 rm -f /var/run/voltguard.shm
 
 if [[ "${PURGE_CONFIG}" == true ]]; then

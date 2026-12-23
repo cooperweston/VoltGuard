@@ -28,11 +28,31 @@ These installers ship with **v1.3.0**. For older versions, see [all releases](ht
 ## Features
 
 - Set a daily charge limit or top up to 100% before a trip.
-- Choose when charging resumes with Sailing Mode.
-- Pause charging when the battery gets hot and schedule limits by weekday.
-- Check power use, battery health and cycle count from the menu bar.
+- Choose when charging resumes with Sailing Mode and pause charging when the battery gets warm.
+- Manage **Schedules**, **Battery Calibration**, and **Forced Discharge** under **Settings → Advanced**.
+- Check power use, battery health, and cycle count from the menu bar.
 
-A background service keeps your limit active after you quit the app. On Intel, VoltGuard uses the SMC charge limit. On Apple silicon, available limits, discharge and sleep behavior depend on firmware and macOS. Unsupported models provide read-only telemetry. See [Apple silicon compatibility and testing](docs/apple-silicon-testing.md).
+The menu bar popover stays focused on daily controls (charge limit slider, presets, **Pause**, and **Top Up**); Option-click the menu bar icon for inline hardware diagnostics. A background service keeps your limit active after you quit the app. On Intel, VoltGuard uses the SMC charge limit. On Apple silicon, available limits, discharge and sleep behavior depend on firmware and macOS. Unsupported models provide read-only telemetry. See [Apple silicon compatibility and testing](docs/apple-silicon-testing.md) and [SECURITY.md](SECURITY.md).
+
+## Hardware Compatibility
+
+| Platform / Model | Backend | Adapter Cutoff | Status |
+| --- | --- | --- | --- |
+| `MacBookPro16,1` (`x86_64`), macOS `26.6.2` (Build `25G83`) | `intelBCLM` (`BCLM`) | `CH0J` (`restrictedByOS` — manual unplug prompt) | Verified on hardware |
+| Apple silicon (`arm64`, macOS 14–15) | `appleSiliconCH0B` (`CH0B`/`CH0C`) | `CH0I` / `CH0J` (firmware-dependent) | Beta (untested on hardware in this branch) |
+| Apple silicon (`arm64`, macOS 26+) | `appleSiliconFirmware` (`bfF0`/`bfD0`/`bfE0`), `appleSiliconCHTE` (`CHTE`), or `appleSiliconPowerUI` (`PowerUI.framework`) | `CHIE` / `CH0I` / `CH0J` (firmware-dependent) | Beta (untested on hardware in this branch) |
+| Unsupported Macs | `unsupported` | None | Read-only telemetry |
+
+## Measured Performance
+
+Measured on `MacBookPro16,1` (`x86_64`, macOS `26.6.2`, Build `25G83`, Swift `6.3.2`, release builds):
+
+- **Live `voltguardd` daemon** (34 min uptime): `0.0%` CPU, `5,068 KB` RSS (`2,280 KB` memory footprint), `46` idle wakeups.
+- **IPC round-trip microbenchmark** (`2,000` iterations, `200` warmup, `2,111`-byte payload):
+  - Current `Foundation` `Codable` over keep-alive Unix domain socket: `149.14 µs` mean (`134.26 µs` p50, `227.92 µs` p95, `387.36 µs` p99).
+  - Removed `FastJSON` + shared memory baseline: `6.86 µs` mean (`SharedMemoryReader` + `FastJSON`) and `26.67 µs` mean (keep-alive socket + `FastJSON`).
+
+Removing ~3,200 lines of custom JSON, shared memory, and C atomics code trades roughly `0.12–0.14 ms` per status update for standard `Foundation` serialization and a single Unix socket transport.
 
 ## Install from Terminal
 
@@ -49,9 +69,9 @@ On Intel, turn off **Optimized Battery Charging** in **System Settings -> Batter
 
 ### Update and uninstall
 
-Choose **Update Now** in the banner or Software Updates settings. VoltGuard checks the package against the release SHA-256 manifest, asks for administrator permission, and restarts with your settings intact.
+Choose **Update Now** in the banner or Software Updates settings. VoltGuard downloads the release `.pkg`, checks it against the exact SHA-256 entry in `SHA256SUMS.txt`, runs `pkgutil --check-signature` (enforcing the pinned Developer ID Team ID when the current installation is Developer ID–signed; unsigned release `.pkg` files are accepted only when unpinned), re-verifies inside a root-owned staging directory, asks for administrator permission, and restarts with your settings intact.
 
-Run `voltguard update` to install the latest verified release in place (`--check`, `--from-source`, and `--force` are also supported). The menu bar app can also check GitHub Releases every 6 hours under **Settings -> General -> Software Updates** with no telemetry sent.
+Run `voltguard update` to use the same verified `.pkg` download and signature/publisher checks from the terminal (`--check`, `--from-source`, and `--force` are also supported). `--from-source` clones the resolved release tag (never mutable `main`) and builds locally; when the installed app or CLI is pinned to a Developer ID Team ID, `--from-source` requires `--force` because local source builds are ad-hoc signed. If the GitHub Releases API cannot be reached, `voltguard update` exits with an error instead of downloading `main/scripts/remote-install.sh`. The menu bar app can also check GitHub Releases every 6 hours under **Settings -> General -> Software Updates** with no telemetry sent.
 
 Uninstall restores charging defaults and removes all binaries, the app bundle, Login Items, and launchd plists:
 
@@ -126,6 +146,7 @@ VoltGuard checks which controls your firmware and macOS allow. Run `voltguard pr
 
 - [Intel hardware, architecture and release builds](docs/development.md)
 - [Apple silicon compatibility and testing](docs/apple-silicon-testing.md)
+- [Security policy and vulnerability reporting](SECURITY.md)
 
 ## License
 

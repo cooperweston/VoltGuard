@@ -149,17 +149,18 @@ function run(argv) {
   var tarName = "";
   var tarUrl = "";
   var sumUrl = "";
+  var expectedPrefix = "https://github.com/" + argv[2] + "/releases/download/";
   for (var i = 0; i < assets.length; i++) {
     var a = assets[i] || {};
     var url = typeof a.browser_download_url === "string" ? a.browser_download_url : "";
-    if (url.indexOf("https://") !== 0) { continue; }
+    if (url.indexOf(expectedPrefix) !== 0) { continue; }
     if (a.name === expectedUniv) { tarName = expectedUniv; tarUrl = url; }
     else if (a.name === expectedArch && !tarUrl) { tarName = expectedArch; tarUrl = url; }
     if (a.name === "SHA256SUMS.txt" && !sumUrl) { sumUrl = url; }
   }
   return tarName + "\n" + tarUrl + "\n" + sumUrl;
 }
-' "${release_json}" "${ARCH}" 2>/dev/null)"; then
+' "${release_json}" "${ARCH}" "${REPO_SLUG}" 2>/dev/null)"; then
         echo "Error: Failed to parse GitHub Releases API JSON response." >&2
         exit 1
     fi
@@ -194,47 +195,61 @@ install_from_prebuilt() {
         exit 1
     fi
 
-    local expected_line
-    expected_line="$(awk -v name="${PREBUILT_TARBALL_NAME}" '$2 == name && $1 ~ /^[0-9a-fA-F]{64}$/ { print $1 "  " $2 }' "${TMP_DIR}/SHA256SUMS.txt")"
-    if ! (cd "${TMP_DIR}" && printf '%s\n' "${expected_line}" | shasum -a 256 -c -); then
+    local expected_hash
+    expected_hash="$(awk -v name="${PREBUILT_TARBALL_NAME}" '$2 == name && $1 ~ /^[0-9a-fA-F]{64}$/ { print tolower($1) }' "${TMP_DIR}/SHA256SUMS.txt")"
+    if ! (cd "${TMP_DIR}" && printf '%s  %s\n' "${expected_hash}" "${PREBUILT_TARBALL_NAME}" | shasum -a 256 -c -); then
         echo "Error: SHA256 checksum verification failed for ${PREBUILT_TARBALL_NAME}." >&2
         exit 1
     fi
 
-    echo "==> Extracting ${PREBUILT_TARBALL_NAME}..."
-    mkdir -p "${TMP_DIR}/extracted"
-    tar -xzf "${TMP_DIR}/${PREBUILT_TARBALL_NAME}" -C "${TMP_DIR}/extracted"
-
-    local payload_dir
-    payload_dir="$(find "${TMP_DIR}/extracted" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    if [[ -z "${payload_dir}" || ! -x "${payload_dir}/bin/voltguardd" || ! -x "${payload_dir}/bin/voltguard" || ! -d "${payload_dir}/VoltGuard.app" ]]; then
-        echo "Error: Downloaded archive is missing expected VoltGuard binaries." >&2
-        exit 1
-    fi
-
-    cat > "${TMP_DIR}/install-prebuilt.sh" <<'EOF'
-#!/usr/bin/env bash
+    echo "==> Installing VoltGuard from verified archive (administrator password may be requested)..."
+    # Close the TOCTOU window: copy the tarball into a root-owned 0700 staging directory,
+    # re-verify SHA-256 as root, then extract and install without executing anything from user TMP_DIR.
+    run_as_root /bin/bash -c '
 set -euo pipefail
 
-PAYLOAD_DIR="$1"
+SRC_TARBALL="$1"
+EXPECTED_HASH="$2"
+TARBALL_NAME="$3"
+
+if [[ ! "${EXPECTED_HASH}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Error: Invalid expected SHA-256 digest." >&2
+    exit 1
+fi
+
+ROOT_STAGE="$(mktemp -d /private/var/tmp/voltguard-install.XXXXXXXX)"
+chmod 0700 "${ROOT_STAGE}"
+cleanup_root() {
+    rm -rf "${ROOT_STAGE}"
+}
+trap cleanup_root EXIT
+
+cp -p -- "${SRC_TARBALL}" "${ROOT_STAGE}/${TARBALL_NAME}"
+(cd "${ROOT_STAGE}" && printf "%s  %s\n" "${EXPECTED_HASH}" "${TARBALL_NAME}" | /usr/bin/shasum -a 256 -c -)
+
+echo "==> Extracting ${TARBALL_NAME}..."
+mkdir -p "${ROOT_STAGE}/extracted"
+tar -xzf "${ROOT_STAGE}/${TARBALL_NAME}" -C "${ROOT_STAGE}/extracted"
+
+PAYLOAD_DIR="$(find "${ROOT_STAGE}/extracted" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+if [[ -z "${PAYLOAD_DIR}" || ! -x "${PAYLOAD_DIR}/bin/voltguardd" || ! -x "${PAYLOAD_DIR}/bin/voltguard" || ! -d "${PAYLOAD_DIR}/VoltGuard.app" ]]; then
+    echo "Error: Downloaded archive is missing expected VoltGuard binaries." >&2
+    exit 1
+fi
+
 REAL_USER="${SUDO_USER:-}"
 if [[ -z "${REAL_USER}" || "${REAL_USER}" == "root" ]]; then
-    CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+    CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
     if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" ]]; then
         REAL_USER="${CONSOLE_USER}"
     fi
 fi
 
 REAL_UID=""
-REAL_GROUP=""
 REAL_HOME=""
 if [[ -n "${REAL_USER}" && "${REAL_USER}" != "root" ]]; then
     REAL_UID="$(id -u "${REAL_USER}")"
-    REAL_GROUP="$(id -gn "${REAL_USER}")"
-    REAL_HOME="$(dscl . -read "/Users/${REAL_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    if [[ -z "${REAL_HOME}" ]]; then
-        REAL_HOME="$(eval echo "~${REAL_USER}")"
-    fi
+    REAL_HOME="$(dscl . -read "/Users/${REAL_USER}" NFSHomeDirectory 2>/dev/null | awk "{print \$2}")"
 fi
 
 EXISTING_INSTALL=false
@@ -255,7 +270,8 @@ fi
 echo "==> Installing /Applications/VoltGuard.app..."
 rm -rf /Applications/VoltGuard.app
 cp -R "${PAYLOAD_DIR}/VoltGuard.app" /Applications/VoltGuard.app
-chmod -R a+rX /Applications/VoltGuard.app
+chown -R root:wheel /Applications/VoltGuard.app
+chmod -R go-w,a+rX /Applications/VoltGuard.app
 
 mkdir -p "/Library/Application Support/VoltGuard"
 chmod 0755 "/Library/Application Support/VoltGuard"
@@ -263,7 +279,7 @@ touch /var/log/voltguardd.log
 chmod 0644 /var/log/voltguardd.log
 
 DAEMON_PLIST="/Library/LaunchDaemons/com.voltguard.daemon.plist"
-cat > "${DAEMON_PLIST}" <<'DAEMONEOF'
+cat > "${DAEMON_PLIST}" <<'\''DAEMONEOF'\''
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -303,13 +319,13 @@ if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" && -d "${REAL_HOME}" ]]; then
 
     if [[ "${EXISTING_INSTALL}" == false ]] || sudo -u "${REAL_USER}" test -f "${AGENT_PLIST}"; then
         # Perform all per-user LaunchAgents file operations as the target user (never write/chown in user home as root).
-        sudo -u "${REAL_USER}" /bin/bash -c '
+        sudo -u "${REAL_USER}" /bin/bash -c '\''
             set -euo pipefail
             umask 022
             mkdir -p "$1"
             rm -f "$2"
             cat > "$2"
-        ' _ "${AGENTS_DIR}" "${AGENT_PLIST}" <<'AGENTEOF'
+        '\'' _ "${AGENTS_DIR}" "${AGENT_PLIST}" <<'\''AGENTEOF'\''
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -343,11 +359,7 @@ fi
 echo ""
 echo "==> VoltGuard installation complete!"
 echo "    Verify: voltguard status"
-EOF
-    chmod +x "${TMP_DIR}/install-prebuilt.sh"
-
-    echo "==> Installing VoltGuard (administrator password may be requested)..."
-    run_as_root "${TMP_DIR}/install-prebuilt.sh" "${payload_dir}"
+' _ "${TMP_DIR}/${PREBUILT_TARBALL_NAME}" "${expected_hash}" "${PREBUILT_TARBALL_NAME}"
 }
 
 if [[ "${FROM_SOURCE}" == true ]]; then

@@ -4,6 +4,31 @@ All notable changes to VoltGuard are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-23
+
+### Added
+- Added verified `.pkg` updates from the update banner, **Settings → General → Software Updates**, and `voltguard update`.
+- Added automated release validation and tagging via `scripts/prepare-release.py` in `.github/workflows/release.yml`.
+- Added [SECURITY.md](SECURITY.md) along with hardware compatibility and measured performance sections in `README.md`.
+- Expanded tests into modular core, daemon, IPC, migration, fixture, and benchmark suites.
+
+### Changed
+- Simplified the menu bar popover around daily controls (charge limit slider, presets, Pause, and Top Up) and moved **Schedules**, **Battery Calibration**, and **Forced Discharge** under **Settings → Advanced**.
+- Replaced the custom `FastJSON` codec, `CVoltGuardAtomics`, and `/var/run/voltguard.shm` shared-memory snapshot layer with `Foundation` `Codable` over the keep-alive Unix domain socket.
+- Split `VoltGuardCore`, `voltguardd`, and `VoltGuardApp` into smaller modules.
+
+### Removed
+- Removed the unvalidated lifetime battery savings model and custom ASCII/calendar date helpers.
+
+### Fixed
+- Handled macOS `pkgutil --check-signature` exit code `1` for valid unsigned release `.pkg` installers when unpinned, while continuing to reject corrupt, invalid, expired, or mismatched packages.
+- Fixed manual `v*` tag pushes in `.github/workflows/release.yml` so `publish` runs on both `main` version bumps and manual tag pushes.
+- Updated `voltguard update` to install verified `.pkg` releases by default, clone exact release tags instead of `main` for `--from-source`, and fail cleanly when GitHub Releases is unreachable.
+
+### Security
+- Verified update `.pkg` files against `SHA256SUMS.txt`, checked package signatures via `pkgutil --check-signature` (enforcing pinned Developer ID Team IDs when signed), and re-verified inside a root-owned staging directory before running `installer`.
+- Hardened CI permissions (`contents: read` on pull requests, `persist-credentials: false`), release download URL validation, and installer staging scripts.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added
@@ -76,3 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Initial public release of VoltGuard for Intel Macs (`x86_64`, macOS 14.0+): `VoltGuardCore`, `voltguardd` LaunchDaemon, `voltguard` CLI, SwiftUI menu bar app, one-line remote installer/uninstaller, Charge Limiter (`BCLM`) with Intel T2 offset, Pause Charging, Sailing Mode, Top Up, Heat Protection, 6-step Calibration, Forced Discharge (`CH0J` probe), Schedules, and live SMC/IOKit telemetry.
+
+[1.3.1]: https://github.com/cooperweston/VoltGuard/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/cooperweston/VoltGuard/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/cooperweston/VoltGuard/releases/tag/v1.2.0

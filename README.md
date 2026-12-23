@@ -19,7 +19,7 @@ Open ** → About This Mac** and choose the installer that matches your MacBo
 | **Chip** · Apple M-series | [Download for Apple silicon](https://github.com/cooperweston/VoltGuard/releases/latest/download/VoltGuard-Apple-Silicon.pkg) | Beta |
 | **Processor** · Intel | [Download for Intel](https://github.com/cooperweston/VoltGuard/releases/latest/download/VoltGuard-Intel.pkg) | Stable |
 
-These installers ship with **v1.3.0**. For older versions, see [all releases](https://github.com/cooperweston/VoltGuard/releases). The packages are unsigned. macOS may require approval under **System Settings → Privacy & Security**.
+These installers ship with **v1.3.1**. Releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See [CHANGELOG.md](CHANGELOG.md) and [all releases](https://github.com/cooperweston/VoltGuard/releases). The packages are unsigned, so macOS may require approval under **System Settings → Privacy & Security**.
 
 <div align="center">
   <img src="docs/media/demo.gif" width="400" alt="VoltGuard menu bar popover demo">
@@ -32,54 +32,45 @@ These installers ship with **v1.3.0**. For older versions, see [all releases](ht
 - Manage **Schedules**, **Battery Calibration**, and **Forced Discharge** under **Settings → Advanced**.
 - Check power use, battery health, and cycle count from the menu bar.
 
-The menu bar popover stays focused on daily controls (charge limit slider, presets, **Pause**, and **Top Up**); Option-click the menu bar icon for inline hardware diagnostics. A background service keeps your limit active after you quit the app. On Intel, VoltGuard uses the SMC charge limit. On Apple silicon, available limits, discharge and sleep behavior depend on firmware and macOS. Unsupported models provide read-only telemetry. See [Apple silicon compatibility and testing](docs/apple-silicon-testing.md) and [SECURITY.md](SECURITY.md).
+The menu bar popover stays focused on daily controls (charge limit slider, presets, **Pause**, and **Top Up**). Option-click the menu bar icon for inline hardware diagnostics. A background service keeps your limit active after you quit the app. On Intel, VoltGuard uses the SMC charge limit. On Apple silicon, available limits, discharge, and sleep behavior depend on firmware and macOS. Unsupported models provide read-only telemetry. See [Apple silicon compatibility and testing](docs/apple-silicon-testing.md) and [SECURITY.md](SECURITY.md).
 
-## Hardware Compatibility
+## Hardware compatibility
 
 | Platform / Model | Backend | Adapter Cutoff | Status |
 | --- | --- | --- | --- |
-| `MacBookPro16,1` (`x86_64`), macOS `26.6.2` (Build `25G83`) | `intelBCLM` (`BCLM`) | `CH0J` (`restrictedByOS` — manual unplug prompt) | Verified on hardware |
-| Apple silicon (`arm64`, macOS 14–15) | `appleSiliconCH0B` (`CH0B`/`CH0C`) | `CH0I` / `CH0J` (firmware-dependent) | Beta (untested on hardware in this branch) |
-| Apple silicon (`arm64`, macOS 26+) | `appleSiliconFirmware` (`bfF0`/`bfD0`/`bfE0`), `appleSiliconCHTE` (`CHTE`), or `appleSiliconPowerUI` (`PowerUI.framework`) | `CHIE` / `CH0I` / `CH0J` (firmware-dependent) | Beta (untested on hardware in this branch) |
+| `MacBookPro16,1` (`x86_64`), macOS `26.6.2` (Build `25G83`) | `intelBCLM` (`BCLM`) | `CH0J` (`restrictedByOS`, manual unplug prompt) | Verified on hardware |
+| Apple silicon (`arm64`, macOS 14–15) | `appleSiliconCH0B` (`CH0B`/`CH0C`) | `CH0I` / `CH0J` (firmware-dependent) | Beta (untested on hardware) |
+| Apple silicon (`arm64`, macOS 26+) | `appleSiliconFirmware` (`bfF0`/`bfD0`/`bfE0`), `appleSiliconCHTE` (`CHTE`), or `appleSiliconPowerUI` (`PowerUI.framework`) | `CHIE` / `CH0I` / `CH0J` (firmware-dependent) | Beta (untested on hardware) |
 | Unsupported Macs | `unsupported` | None | Read-only telemetry |
 
-## Measured Performance
+## Measured performance
 
 Measured on `MacBookPro16,1` (`x86_64`, macOS `26.6.2`, Build `25G83`, Swift `6.3.2`, release builds):
 
 - **Live `voltguardd` daemon** (34 min uptime): `0.0%` CPU, `5,068 KB` RSS (`2,280 KB` memory footprint), `46` idle wakeups.
-- **IPC round-trip microbenchmark** (`2,000` iterations, `200` warmup, `2,111`-byte payload):
-  - Current `Foundation` `Codable` over keep-alive Unix domain socket: `149.14 µs` mean (`134.26 µs` p50, `227.92 µs` p95, `387.36 µs` p99).
-  - Removed `FastJSON` + shared memory baseline: `6.86 µs` mean (`SharedMemoryReader` + `FastJSON`) and `26.67 µs` mean (keep-alive socket + `FastJSON`).
-
-Removing ~3,200 lines of custom JSON, shared memory, and C atomics code trades roughly `0.12–0.14 ms` per status update for standard `Foundation` serialization and a single Unix socket transport.
+- **IPC round-trip** (`2,000` iterations, `200` warmup, `2,111`-byte payload): `149.14 µs` mean (`134.26 µs` p50, `227.92 µs` p95, `387.36 µs` p99) over keep-alive Unix domain socket with `Foundation` `Codable`.
 
 ## Install from Terminal
-
-The installer selects the native archive and checks its SHA-256 checksum. If no matching archive is available, it builds from source using Xcode Command Line Tools.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-install.sh | bash
 ```
 
-- Install a specific tag: `curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-install.sh | bash -s -- --version v1.3.0`
-- Always build from source: `curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-install.sh | bash -s -- --from-source`
+The script downloads the native release archive, verifies its SHA-256 checksum, and falls back to building from source if no archive is available. Pass `bash -s -- --version v1.3.1` to install a specific tag, or `bash -s -- --from-source` to build locally.
 
-On Intel, turn off **Optimized Battery Charging** in **System Settings -> Battery -> Battery Health** so macOS does not fight `BCLM`.
+On Intel, turn off **Optimized Battery Charging** in **System Settings → Battery → Battery Health** so macOS does not override `BCLM`.
 
 ### Update and uninstall
 
-Choose **Update Now** in the banner or Software Updates settings. VoltGuard downloads the release `.pkg`, checks it against the exact SHA-256 entry in `SHA256SUMS.txt`, runs `pkgutil --check-signature` (enforcing the pinned Developer ID Team ID when the current installation is Developer ID–signed; unsigned release `.pkg` files are accepted only when unpinned), re-verifies inside a root-owned staging directory, asks for administrator permission, and restarts with your settings intact.
+Update from the menu bar banner, **Settings → General → Software Updates**, or `voltguard update`. Updates verify `SHA256SUMS.txt` and package signatures before installing. See [SECURITY.md](SECURITY.md) for verification details.
 
-Run `voltguard update` to use the same verified `.pkg` download and signature/publisher checks from the terminal (`--check`, `--from-source`, and `--force` are also supported). `--from-source` clones the resolved release tag (never mutable `main`) and builds locally; when the installed app or CLI is pinned to a Developer ID Team ID, `--from-source` requires `--force` because local source builds are ad-hoc signed. If the GitHub Releases API cannot be reached, `voltguard update` exits with an error instead of downloading `main/scripts/remote-install.sh`. The menu bar app can also check GitHub Releases every 6 hours under **Settings -> General -> Software Updates** with no telemetry sent.
-
-Uninstall restores charging defaults and removes all binaries, the app bundle, Login Items, and launchd plists:
+Uninstall restores charging defaults and removes the app, CLI, daemon, and launchd plists:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-uninstall.sh | bash
 ```
 
-Add `--purge-config` after `bash -s --` to also delete `/Library/Application Support/VoltGuard` and `/var/log/voltguardd.log`. Local equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
+Pass `bash -s -- --purge-config` to also remove `/Library/Application Support/VoltGuard` and `/var/log/voltguardd.log`. Local equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
 
 ## Screenshots
 
@@ -111,7 +102,7 @@ voltguard version                                     # Print CLI version
 <summary>Example <code>voltguard status</code> output on Intel</summary>
 
 ```text
-VoltGuard Status (v1.3.0)
+VoltGuard Status (v1.3.1)
 ============================================================
   Daemon         : Online (PID 4120, uptime 5h 7m)
   Operating Mode : Running on Power Adapter
@@ -144,9 +135,10 @@ VoltGuard checks which controls your firmware and macOS allow. Run `voltguard pr
 
 ## Developer guides
 
-- [Intel hardware, architecture and release builds](docs/development.md)
+- [Intel hardware, architecture, and release builds](docs/development.md)
 - [Apple silicon compatibility and testing](docs/apple-silicon-testing.md)
 - [Security policy and vulnerability reporting](SECURITY.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 

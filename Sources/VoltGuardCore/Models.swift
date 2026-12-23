@@ -7,7 +7,7 @@ public enum VoltGuardPaths {
     public static let configPath = "/Library/Application Support/VoltGuard/config.json"
     public static let runtimeStatePath = "/Library/Application Support/VoltGuard/runtime-state.json"
     public static let daemonLogPath = "/var/log/voltguardd.log"
-    public static let version = "1.3.0"
+    public static let version = "1.3.1"
 }
 
 public enum CH0JCapability: String, Codable, Sendable, Equatable {

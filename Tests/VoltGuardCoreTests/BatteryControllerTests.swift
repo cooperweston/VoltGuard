@@ -548,10 +548,15 @@ final class BatteryControllerTests: XCTestCase {
 
     // MARK: - Live BatteryReader Sanity Check
 
-    func testLiveBatteryReaderSanityCheck() {
+    func testLiveBatteryReaderSanityCheck() throws {
         let reader = BatteryReader()
         let smc = try? SMCClient()
         let telemetry = reader.readTelemetry(smc: smc, ch0jCapability: .unknown)
+
+        try XCTSkipUnless(
+            telemetry.hasSocReading && telemetry.designCapacityMah > 0,
+            "No physical AppleSmartBattery present on this host (e.g. desktop Mac or CI VM)."
+        )
 
         // Temperature MUST be in realistic Celsius range (10...90°C), never raw deci-Kelvin (300+ K)
         XCTAssertGreaterThanOrEqual(telemetry.temperatureC, 10.0)

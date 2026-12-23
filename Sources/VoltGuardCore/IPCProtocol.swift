@@ -219,7 +219,12 @@ public struct VoltGuardIPCClient: Sendable {
         let fd = try openUnixSocket(path: socketPath, timeoutSeconds: timeoutSeconds)
         defer { close(fd) }
 
-        let payload = VoltGuardCodec.encodeCommandLine(command)
+        let payload: Data
+        do {
+            payload = try VoltGuardCodec.encodeCommandLine(command)
+        } catch {
+            throw IPCError.sendFailed(error.localizedDescription)
+        }
         _ = try writeAll(fd: fd, payload: payload)
 
         var leftover = Data()
@@ -270,7 +275,12 @@ public final class VoltGuardIPCConnection: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let payload = VoltGuardCodec.encodeCommandLine(command)
+        let payload: Data
+        do {
+            payload = try VoltGuardCodec.encodeCommandLine(command)
+        } catch {
+            throw IPCError.sendFailed(error.localizedDescription)
+        }
         let hadOpenConnection = (fd >= 0)
 
         for attempt in 0..<2 {

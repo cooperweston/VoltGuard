@@ -90,6 +90,7 @@ fi
 rm -f /usr/local/bin/voltguard
 rm -rf /Applications/VoltGuard.app
 rm -f /var/run/voltguard.sock
+# Clean up legacy shared-memory file from v1.3.0 and earlier
 rm -f /var/run/voltguard.shm
 
 if [[ "${PURGE_CONFIG}" == true ]]; then

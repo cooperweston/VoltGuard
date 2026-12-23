@@ -58,8 +58,7 @@ final class DaemonService: @unchecked Sendable {
     private var cachedStatusPayload: Data?
     private var cachedStatusUptimeSec: Int = -1
 
-    // Zero-syscall mmap SeqLock publisher + Darwin notify push deduplication
-    private var sharedMemory: SharedMemoryWriter?
+    // Darwin notify push deduplication
     private struct NotificationFingerprint: Equatable {
         var configRevision: UInt64
         var mode: OperatingMode
@@ -132,11 +131,6 @@ final class DaemonService: @unchecked Sendable {
         let watcherReady = watcher.start()
 
         stateQueue.sync {
-            self.sharedMemory = SharedMemoryWriter(path: VoltGuardPaths.sharedMemoryPath)
-            if self.sharedMemory != nil {
-                DaemonLogger.info("Shared memory snapshot ready at \(VoltGuardPaths.sharedMemoryPath)")
-            }
-
             self.powerWatcherReady = watcherReady
             let detected = self.smc.detectChargeControlBackend(powerUI: self.powerUI)
             self.chargeControlBackend = detected.backend
@@ -268,8 +262,6 @@ final class DaemonService: @unchecked Sendable {
                 }
             }
             self.releaseSleepAssertionLocked()
-            self.sharedMemory?.close(unlinkFile: true)
-            self.sharedMemory = nil
             self.scheduleSaveRuntimeStateLocked()
             return false
         }
@@ -363,7 +355,7 @@ final class DaemonService: @unchecked Sendable {
                     if self.lastDecision == nil {
                         self.runControlCycleLocked(forceReapply: false, reason: "getMenuBarStatus-init", forceFullSMC: false)
                     } else {
-                        self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: false)
+                        self.notifyClientsIfChangedLocked()
                     }
                 }
                 return self.encodedStatusResponseLocked(nowNs: nowNs)
@@ -387,7 +379,7 @@ final class DaemonService: @unchecked Sendable {
                     if self.lastDecision == nil {
                         self.runControlCycleLocked(forceReapply: false, reason: "getMenuBarPowerStatus-init", forceFullSMC: false)
                     } else {
-                        self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: false)
+                        self.notifyClientsIfChangedLocked()
                     }
                 }
                 return self.encodedStatusResponseLocked(nowNs: nowNs)
@@ -404,7 +396,7 @@ final class DaemonService: @unchecked Sendable {
                     if self.lastDecision == nil {
                         self.runControlCycleLocked(forceReapply: false, reason: "getStatus-init", forceFullSMC: false, reuseCurrentTelemetry: true)
                     } else {
-                        self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: false)
+                        self.notifyClientsIfChangedLocked()
                     }
                 }
                 return self.encodedStatusResponseLocked(nowNs: nowNs)
@@ -509,7 +501,7 @@ final class DaemonService: @unchecked Sendable {
                 self.bumpRevisionLocked()
                 self.scheduleSaveConfigLocked()
                 self.cachedStatusPayload = nil
-                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.notifyClientsIfChangedLocked()
                 self.rescheduleControlTimerLocked()
                 return self.encodeResponseLocked(message: "Schedule saved", nowNs: nowNs)
 
@@ -524,7 +516,7 @@ final class DaemonService: @unchecked Sendable {
                 self.bumpRevisionLocked()
                 self.scheduleSaveConfigLocked()
                 self.cachedStatusPayload = nil
-                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.notifyClientsIfChangedLocked()
                 self.rescheduleControlTimerLocked()
                 return self.encodeResponseLocked(message: enabled ? "Schedule enabled" : "Schedule disabled", nowNs: nowNs)
 
@@ -535,7 +527,7 @@ final class DaemonService: @unchecked Sendable {
                 self.scheduleSaveConfigLocked()
                 self.scheduleSaveRuntimeStateLocked()
                 self.cachedStatusPayload = nil
-                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.notifyClientsIfChangedLocked()
                 self.rescheduleControlTimerLocked()
                 return self.encodeResponseLocked(message: "Schedule deleted", nowNs: nowNs)
 
@@ -880,7 +872,7 @@ final class DaemonService: @unchecked Sendable {
                 let cutoffName = self.adapterCutoffKey?.rawValue ?? "none"
                 let diag = "Hardware Probe: backend=\(self.chargeControlBackend.rawValue), BCLM=\(bclmDesc), cutoff=\(cutoffName):\(self.ch0jCapability.rawValue) (raw=\(ch0jDesc)), UI SoC=\(telemetry.uiSoc)%, Raw SoC=\(telemetry.rawSoc)%, Temp=\(String(format: "%.1f", telemetry.temperatureC))°C"
                 DaemonLogger.info(diag)
-                self.publishSharedMemoryLocked(nowNs: nowNs, notifyIfChanged: true)
+                self.notifyClientsIfChangedLocked()
                 return self.encodeResponseLocked(message: diag, nowNs: nowNs)
             }
         }
@@ -1461,7 +1453,9 @@ final class DaemonService: @unchecked Sendable {
         lastTelemetry = telemetry
         lastDecision = decision
         cachedStatusPayload = nil
-        publishSharedMemoryLocked(nowNs: DispatchTime.now().uptimeNanoseconds, notifyIfChanged: !isSleeping)
+        if !isSleeping {
+            notifyClientsIfChangedLocked()
+        }
         rescheduleControlTimerLocked()
         return hardwareError
     }
@@ -1636,7 +1630,6 @@ final class DaemonService: @unchecked Sendable {
                 if self.lastPersistenceError != combinedError {
                     self.lastPersistenceError = combinedError
                     self.cachedStatusPayload = nil
-                    self.publishSharedMemoryLocked(nowNs: DispatchTime.now().uptimeNanoseconds, notifyIfChanged: false)
                 }
             }
         }
@@ -1690,39 +1683,27 @@ final class DaemonService: @unchecked Sendable {
         }
     }
 
-    // MARK: - Fast Cached Status Encoding & Shared Memory Publishing
+    // MARK: - Cached Status Encoding & Change Notifications
 
-    private func publishSharedMemoryLocked(nowNs: UInt64, notifyIfChanged: Bool) {
-        guard let shm = sharedMemory else { return }
-        let uptime = uptimeSeconds(nowNs: nowNs)
-        let status = buildStatusLocked(uptimeSec: uptime)
-        let encodedStatus = VoltGuardCodec.encodeStatus(status)
-        shm.publish(
-            status: status,
-            encodedStatusJSON: encodedStatus,
-            startedAtUptimeNs: startedAtNs,
-            updatedAtUptimeNs: nowNs,
-            lastFullSMCUptimeNs: lastFullSMCRefreshNs,
-            lastPowerUptimeNs: lastPowerRefreshNs
+    private func notifyClientsIfChangedLocked() {
+        let decision = lastDecision
+        let mode = decision?.mode ?? (config.enabled ? .holdingOnAC : .disabled)
+        let targetBclm = Int(decision?.targetBclm ?? (chargeControlBackend.usesHardwareOffset ? config.effectiveHardwareLimitForTarget : UInt8(config.chargeLimitUI)))
+        let fp = NotificationFingerprint(
+            configRevision: configRevision,
+            mode: mode,
+            uiSoc: lastTelemetry.uiSoc,
+            externalConnected: lastTelemetry.externalConnected,
+            isCharging: lastTelemetry.isCharging,
+            sailingHolding: runtimeState.sailingHolding,
+            heatPaused: runtimeState.heatPaused,
+            targetBclm: targetBclm,
+            lastHardwareError: lastHardwareError,
+            calibrationPhase: config.calibration.phase
         )
-
-        if notifyIfChanged {
-            let fp = NotificationFingerprint(
-                configRevision: status.configRevision,
-                mode: status.mode,
-                uiSoc: status.telemetry.uiSoc,
-                externalConnected: status.telemetry.externalConnected,
-                isCharging: status.telemetry.isCharging,
-                sailingHolding: status.sailingHolding,
-                heatPaused: status.heatPaused,
-                targetBclm: status.targetBclm,
-                lastHardwareError: status.lastHardwareError,
-                calibrationPhase: status.config.calibration.phase
-            )
-            if fp != lastNotifiedFingerprint {
-                lastNotifiedFingerprint = fp
-                notify_post(VoltGuardPaths.statusChangedNotification)
-            }
+        if fp != lastNotifiedFingerprint {
+            lastNotifiedFingerprint = fp
+            notify_post(VoltGuardPaths.statusChangedNotification)
         }
     }
 

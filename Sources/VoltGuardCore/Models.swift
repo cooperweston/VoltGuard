@@ -2,7 +2,6 @@ import Foundation
 
 public enum VoltGuardPaths {
     public static let socketPath = "/var/run/voltguard.sock"
-    public static let sharedMemoryPath = "/var/run/voltguard.shm"
     public static let statusChangedNotification = "com.voltguard.statusChanged"
     public static let supportDir = "/Library/Application Support/VoltGuard"
     public static let configPath = "/Library/Application Support/VoltGuard/config.json"

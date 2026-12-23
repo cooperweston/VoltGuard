@@ -725,7 +725,7 @@ final class BatteryControllerTests: XCTestCase {
             .deleteSchedule(id: schedule.id),
         ]
         for cmd in commands {
-            let line = VoltGuardCodec.encodeCommandLine(cmd)
+            let line = try VoltGuardCodec.encodeCommandLine(cmd)
             let trimmed = line.dropLast() // strip '\n'
             let parsedFast = try VoltGuardCodec.decodeCommand(from: Data(trimmed))
             XCTAssertEqual(parsedFast, cmd)
@@ -1329,7 +1329,7 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertThrowsError(try VoltGuardCodec.decodeCommand(from: concatenated))
 
         // New lightweight power command round-trip
-        let powerCmdData = VoltGuardCodec.encodeCommandLine(.getMenuBarPowerStatus)
+        let powerCmdData = try VoltGuardCodec.encodeCommandLine(.getMenuBarPowerStatus)
         let decodedPowerCmd = try VoltGuardCodec.decodeCommand(from: powerCmdData)
         XCTAssertEqual(decodedPowerCmd, .getMenuBarPowerStatus)
 
@@ -1480,177 +1480,6 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertEqual(invalidDecision.mode, .sailing)
     }
 
-    func testSharedMemoryRejectsExpiredStatusAndStaleSMCIndependently() throws {
-        let path = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voltguard-age-\(UUID().uuidString).shm").path
-        let writer = try XCTUnwrap(SharedMemoryWriter(path: path))
-        defer { writer.close(unlinkFile: true) }
-        let reader = SharedMemoryReader(path: path)
-        defer { reader.close() }
-
-        let status = DaemonStatus(daemonPid: getpid())
-        let json = VoltGuardCodec.encodeStatus(status)
-        func publish(updatedAt: UInt64, lastFullSMC: UInt64) {
-            writer.publish(
-                status: status, encodedStatusJSON: json, startedAtUptimeNs: 1,
-                updatedAtUptimeNs: updatedAt, lastFullSMCUptimeNs: lastFullSMC,
-                lastPowerUptimeNs: updatedAt
-            )
-        }
-
-        let now = DispatchTime.now().uptimeNanoseconds
-        let ttl: UInt64 = 5_000_000_000
-        publish(updatedAt: 1, lastFullSMC: 1)
-        XCTAssertNotNil(reader.readStatus())
-        XCTAssertNil(reader.readStatus(maxAgeNs: ttl))
-
-        publish(updatedAt: now, lastFullSMC: 1)
-        XCTAssertNotNil(reader.readStatus(maxAgeNs: ttl))
-        XCTAssertNil(reader.readStatus(maxAgeNs: ttl, requireFreshFullSMC: true, fullSMCTTLNs: ttl))
-
-        publish(updatedAt: now, lastFullSMC: now)
-        XCTAssertNotNil(reader.readStatus(maxAgeNs: ttl, requireFreshFullSMC: true, fullSMCTTLNs: ttl))
-    }
-
-    func testSharedMemorySeqLockRoundTripAndConcurrentReads() throws {
-        let shmPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voltguard-test-\(UUID().uuidString).shm").path
-        defer { _ = unlink(shmPath) }
-
-        guard let writer = SharedMemoryWriter(path: shmPath) else {
-            XCTFail("Failed to create SharedMemoryWriter at \(shmPath)")
-            return
-        }
-        let reader = SharedMemoryReader(path: shmPath)
-        defer {
-            reader.close()
-            writer.close(unlinkFile: true)
-        }
-
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let fixedDate = Date(timeIntervalSince1970: 1_797_832_773)
-        let status = DaemonStatus(
-            daemonPid: getpid(),
-            uptimeSeconds: 123,
-            configRevision: 7,
-            telemetry: BatteryTelemetry(
-                timestamp: fixedDate,
-                uiSoc: 78,
-                rawSoc: 75,
-                batteryPowerWatts: -1.5,
-                systemPowerWatts: 22.4,
-                adapterPowerWatts: 25.0,
-                temperatureC: 34.5,
-                externalConnected: true,
-                smcBclm: 77
-            ),
-            config: VoltGuardConfig(enabled: true, chargeLimitUI: 80),
-            mode: .sailing,
-            targetBclm: 72,
-            sailingHolding: true,
-            heatPaused: false,
-            ch0jCapability: .restrictedByOS,
-            statusNote: "Sailing test"
-        )
-        let encoded = VoltGuardCodec.encodeStatus(status)
-        writer.publish(
-            status: status,
-            encodedStatusJSON: encoded,
-            startedAtUptimeNs: nowNs &- 123_000_000_000,
-            updatedAtUptimeNs: nowNs,
-            lastFullSMCUptimeNs: nowNs,
-            lastPowerUptimeNs: nowNs
-        )
-
-        // 1. Fast POD snapshot (~50 ns, zero JSON)
-        let fast = try XCTUnwrap(reader.readFastSnapshot())
-        XCTAssertEqual(fast.daemonPid, getpid())
-        XCTAssertEqual(fast.configRevision, 7)
-        XCTAssertEqual(fast.uiSoc, 78)
-        XCTAssertEqual(fast.rawSoc, 75)
-        XCTAssertEqual(fast.chargeLimitUI, 80)
-        XCTAssertEqual(fast.targetBclm, 72)
-        XCTAssertEqual(fast.smcBclm, 77)
-        XCTAssertEqual(fast.mode, .sailing)
-        XCTAssertEqual(fast.ch0jCapability, .restrictedByOS)
-        XCTAssertTrue(fast.sailingHolding)
-        XCTAssertFalse(fast.heatPaused)
-        XCTAssertEqual(fast.systemPowerWatts, 22.4, accuracy: 0.001)
-        XCTAssertEqual(fast.temperatureC, 34.5, accuracy: 0.001)
-
-        // 2. Full DaemonStatus decode from mmap JSON
-        let (_, decodedStatus) = try XCTUnwrap(reader.readStatus(maxAgeNs: 5_000_000_000, requireFreshFullSMC: true))
-        XCTAssertEqual(decodedStatus.configRevision, 7)
-        XCTAssertEqual(decodedStatus.telemetry.uiSoc, 78)
-        XCTAssertEqual(decodedStatus.mode, .sailing)
-        XCTAssertEqual(decodedStatus.statusNote, "Sailing test")
-
-        // 3. Concurrent writer + reader tear-free stress test
-        let writeGroup = DispatchGroup()
-        let firstPublished = DispatchSemaphore(value: 0)
-        writeGroup.enter()
-        DispatchQueue.global(qos: .userInteractive).async {
-            defer { writeGroup.leave() }
-            for i in 1...500 {
-                var s = status
-                s.configRevision = UInt64(i)
-                s.telemetry.uiSoc = i % 101
-                s.targetBclm = (i % 80) + 10
-                let json = VoltGuardCodec.encodeStatus(s)
-                let t = DispatchTime.now().uptimeNanoseconds
-                writer.publish(
-                    status: s,
-                    encodedStatusJSON: json,
-                    startedAtUptimeNs: t,
-                    updatedAtUptimeNs: t,
-                    lastFullSMCUptimeNs: t,
-                    lastPowerUptimeNs: t
-                )
-                if i == 1 { firstPublished.signal() }
-            }
-        }
-        firstPublished.wait()
-        var successfulReads = 0
-        for _ in 0..<500 {
-            if let (snap, st) = reader.readStatus(maxAgeNs: 5_000_000_000) {
-                successfulReads += 1
-                XCTAssertEqual(snap.configRevision, st.configRevision)
-                XCTAssertEqual(snap.uiSoc, st.telemetry.uiSoc)
-                XCTAssertEqual(snap.targetBclm, st.targetBclm)
-            }
-        }
-        writeGroup.wait()
-        XCTAssertGreaterThan(successfulReads, 0, "No snapshots were checked for consistency")
-        let final = try XCTUnwrap(reader.readStatus(maxAgeNs: 5_000_000_000))
-        XCTAssertEqual(final.snapshot.configRevision, 500)
-        XCTAssertEqual(final.status.configRevision, 500)
-
-        // 4. Clean shutdown sets daemonPid = 0 & jsonLength = 0 and unlinks the old inode
-        writer.close(unlinkFile: true)
-        XCTAssertNil(reader.readFastSnapshot())
-        XCTAssertNil(reader.readStatus(maxAgeNs: 5_000_000_000))
-
-        // 5. Daemon restart onto a new inode must automatically remap in existing readers
-        guard let restartedWriter = SharedMemoryWriter(path: shmPath) else {
-            XCTFail("Failed to recreate SharedMemoryWriter at \(shmPath)")
-            return
-        }
-        defer { restartedWriter.close(unlinkFile: true) }
-        var restartedStatus = status
-        restartedStatus.configRevision = 999
-        let restartedNowNs = DispatchTime.now().uptimeNanoseconds
-        restartedWriter.publish(
-            status: restartedStatus,
-            encodedStatusJSON: VoltGuardCodec.encodeStatus(restartedStatus),
-            startedAtUptimeNs: restartedNowNs,
-            updatedAtUptimeNs: restartedNowNs,
-            lastFullSMCUptimeNs: restartedNowNs,
-            lastPowerUptimeNs: restartedNowNs
-        )
-        let (_, remappedStatus) = try XCTUnwrap(reader.readStatus(maxAgeNs: 5_000_000_000))
-        XCTAssertEqual(remappedStatus.configRevision, 999)
-    }
-
     func testPowerCyclesSavedAccumulationAndFastJSONRoundTrip() throws {
         let t0 = Date(timeIntervalSince1970: 1_797_832_000)
         let cfg = VoltGuardConfig(
@@ -1751,29 +1580,6 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertEqual(decodedFast.status?.estimatedCyclesSaved ?? -1, 12.345, accuracy: 0.0001)
         XCTAssertEqual(decodedFast.status?.protectedHoursOnAC ?? -1, 456.5, accuracy: 0.0001)
         XCTAssertEqual(decodedFast.status?.savingsTrackingSince, t0)
-    }
-
-    func testSharedMemoryWriterRejectsSymlinkAndGroupWritableFile() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voltguard-shm-sec-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        // 1. Symlink to victim file must be rejected without modifying victim
-        let victimURL = dir.appendingPathComponent("victim.txt")
-        let sentinel = Data("keep-me-intact".utf8)
-        try sentinel.write(to: victimURL)
-        let symlinkURL = dir.appendingPathComponent("evil.shm")
-        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: victimURL)
-        XCTAssertNil(SharedMemoryWriter(path: symlinkURL.path))
-        XCTAssertEqual(try Data(contentsOf: victimURL), sentinel)
-
-        // 2. Group-writable pre-existing file must be rejected without truncating
-        let writableURL = dir.appendingPathComponent("writable.shm")
-        try sentinel.write(to: writableURL)
-        XCTAssertEqual(chmod(writableURL.path, 0o664), 0)
-        XCTAssertNil(SharedMemoryWriter(path: writableURL.path))
-        XCTAssertEqual(try Data(contentsOf: writableURL), sentinel)
     }
 
     func testScheduleCatchUpHandlesDSTSpringForwardAndFallBack() throws {
@@ -2087,28 +1893,6 @@ final class BatteryControllerTests: XCTestCase {
                 return XCTFail("Expected the original SMC failure, got \(error)")
             }
         }
-    }
-
-    func testSharedMemoryWriterEnforcesExclusiveOwnership() {
-        let shmPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voltguard-lock-\(UUID().uuidString).shm").path
-        defer { _ = unlink(shmPath) }
-
-        guard let first = SharedMemoryWriter(path: shmPath) else {
-            XCTFail("First SharedMemoryWriter should succeed")
-            return
-        }
-        // Second writer on the same live file must be rejected via flock(LOCK_EX | LOCK_NB)
-        XCTAssertNil(SharedMemoryWriter(path: shmPath), "Duplicate writer must be rejected while first writer holds lock")
-
-        first.close(unlinkFile: false)
-
-        // Once closed, a new writer can acquire exclusive ownership cleanly
-        guard let second = SharedMemoryWriter(path: shmPath) else {
-            XCTFail("Second SharedMemoryWriter should succeed after first closes")
-            return
-        }
-        second.close(unlinkFile: true)
     }
 
     func testFastJSONRejectsMalformedUTF8AndUnescapedControlCharsAndRoundTripsNewFields() throws {
@@ -2433,11 +2217,7 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertEqual(cal.targetFirmwareLower, 10)
     }
 
-    func testAppleSiliconFieldsFastJSONAndSharedMemoryRoundTrip() throws {
-        let shmPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voltguard-as-\(UUID().uuidString).shm").path
-        defer { _ = unlink(shmPath) }
-
+    func testAppleSiliconFieldsCodecRoundTrip() throws {
         let status = DaemonStatus(
             daemonPid: getpid(),
             uptimeSeconds: 42,
@@ -2460,50 +2240,15 @@ final class BatteryControllerTests: XCTestCase {
             supportedNativeLimits: [80, 85, 90, 95, 100]
         )
 
-        // FastJSON <-> Foundation round-trip
         let resp = IPCResponse(ok: true, status: status)
-        let fastEncoded = VoltGuardCodec.encodeResponse(resp)
-        let fDec = JSONDecoder(); fDec.dateDecodingStrategy = .iso8601
-        let decodedFoundation = try fDec.decode(IPCResponse.self, from: fastEncoded)
-        XCTAssertEqual(decodedFoundation.status?.chargeControlBackend, .appleSiliconFirmware)
-        XCTAssertEqual(decodedFoundation.status?.adapterCutoffKey, .chie)
-        XCTAssertEqual(decodedFoundation.status?.chargingInhibited, true)
-        XCTAssertEqual(decodedFoundation.status?.supportedNativeLimits, [80, 85, 90, 95, 100])
-        XCTAssertEqual(decodedFoundation.status?.telemetry.smcChargingInhibited, true)
-        XCTAssertEqual(decodedFoundation.status?.telemetry.smcFirmwareUpper, 80)
-        XCTAssertEqual(decodedFoundation.status?.telemetry.smcFirmwareLower, 75)
-
-        let decodedFast = try VoltGuardCodec.decodeResponse(from: fastEncoded)
-        XCTAssertEqual(decodedFast.status?.chargeControlBackend, .appleSiliconFirmware)
-        XCTAssertEqual(decodedFast.status?.adapterCutoffKey, .chie)
-        XCTAssertEqual(decodedFast.status?.chargingInhibited, true)
-        XCTAssertEqual(decodedFast.status?.supportedNativeLimits, [80, 85, 90, 95, 100])
-        XCTAssertEqual(decodedFast.status?.telemetry.smcChargingInhibited, true)
-        XCTAssertEqual(decodedFast.status?.telemetry.smcFirmwareUpper, 80)
-        XCTAssertEqual(decodedFast.status?.telemetry.smcFirmwareLower, 75)
-
-        // SharedMemory SeqLock round-trip
-        guard let writer = SharedMemoryWriter(path: shmPath) else {
-            XCTFail("Failed to create SharedMemoryWriter")
-            return
-        }
-        let reader = SharedMemoryReader(path: shmPath)
-        defer {
-            reader.close()
-            writer.close(unlinkFile: true)
-        }
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        writer.publish(
-            status: status,
-            encodedStatusJSON: VoltGuardCodec.encodeStatus(status),
-            startedAtUptimeNs: nowNs,
-            updatedAtUptimeNs: nowNs,
-            lastFullSMCUptimeNs: nowNs,
-            lastPowerUptimeNs: nowNs
-        )
-        let snap = try XCTUnwrap(reader.readFastSnapshot())
-        XCTAssertEqual(snap.chargeControlBackend, .appleSiliconFirmware)
-        XCTAssertEqual(snap.adapterCutoffKey, .chie)
-        XCTAssertTrue(snap.chargingInhibited)
+        let encoded = VoltGuardCodec.encodeResponse(resp)
+        let decoded = try VoltGuardCodec.decodeResponse(from: encoded)
+        XCTAssertEqual(decoded.status?.chargeControlBackend, .appleSiliconFirmware)
+        XCTAssertEqual(decoded.status?.adapterCutoffKey, .chie)
+        XCTAssertEqual(decoded.status?.chargingInhibited, true)
+        XCTAssertEqual(decoded.status?.supportedNativeLimits, [80, 85, 90, 95, 100])
+        XCTAssertEqual(decoded.status?.telemetry.smcChargingInhibited, true)
+        XCTAssertEqual(decoded.status?.telemetry.smcFirmwareUpper, 80)
+        XCTAssertEqual(decoded.status?.telemetry.smcFirmwareLower, 75)
     }
 }

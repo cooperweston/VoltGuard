@@ -12,8 +12,7 @@ enum ConfigStore {
         if fileManager.fileExists(atPath: configPath) {
             do {
                 let data = try Data(contentsOf: configURL)
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = VoltGuardCodec.makeFastDateDecodingStrategy()
+                let decoder = VoltGuardCodec.makeDecoder()
                 let decoded = try decoder.decode(VoltGuardConfig.self, from: data).clamped()
                 DaemonLogger.info("Loaded config from \(configPath) (enabled=\(decoded.enabled), limit=\(decoded.chargeLimitUI)%, offset=\(decoded.hardwareOffset))")
                 return decoded
@@ -51,9 +50,7 @@ enum ConfigStore {
             _ = chmod(supportDir, 0o755)
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = VoltGuardCodec.makeFastDateEncodingStrategy()
+        let encoder = VoltGuardCodec.makeEncoder(prettyPrinted: true)
         let data = try encoder.encode(config.clamped())
 
         let configURL = URL(fileURLWithPath: configPath)
@@ -70,8 +67,7 @@ enum ConfigStore {
         }
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: path))
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = VoltGuardCodec.makeFastDateDecodingStrategy()
+            let decoder = VoltGuardCodec.makeDecoder()
             return try decoder.decode(ControllerRuntimeState.self, from: data)
         } catch {
             DaemonLogger.warn("Could not load runtime state at \(path): \(error.localizedDescription)")
@@ -89,9 +85,8 @@ enum ConfigStore {
             try fileManager.createDirectory(at: URL(fileURLWithPath: supportDir, isDirectory: true), withIntermediateDirectories: true)
             _ = chmod(supportDir, 0o755)
         }
-        let encoder = JSONEncoder()
+        let encoder = VoltGuardCodec.makeEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = VoltGuardCodec.makeFastDateEncodingStrategy()
         let data = try encoder.encode(state)
         try data.write(to: URL(fileURLWithPath: path), options: .atomic)
         _ = chmod(path, 0o644)

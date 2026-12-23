@@ -14,10 +14,6 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "CVoltGuardAtomics",
-            publicHeadersPath: "include"
-        ),
-        .target(
             name: "CPowerUIBridge",
             publicHeadersPath: "include",
             linkerSettings: [
@@ -26,7 +22,7 @@ let package = Package(
         ),
         .target(
             name: "VoltGuardCore",
-            dependencies: ["CVoltGuardAtomics", "CPowerUIBridge"],
+            dependencies: ["CPowerUIBridge"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),

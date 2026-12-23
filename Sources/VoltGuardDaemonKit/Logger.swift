@@ -1,6 +1,6 @@
 import Foundation
 
-enum DaemonLogger {
+public enum DaemonLogger {
     private static let lock = NSLock()
     private nonisolated(unsafe) static let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -8,15 +8,15 @@ enum DaemonLogger {
         return f
     }()
 
-    static func info(_ message: String) {
+    public static func info(_ message: String) {
         log(level: "INFO", message: message, toStderr: false)
     }
 
-    static func warn(_ message: String) {
+    public static func warn(_ message: String) {
         log(level: "WARN", message: message, toStderr: false)
     }
 
-    static func error(_ message: String) {
+    public static func error(_ message: String) {
         log(level: "ERROR", message: message, toStderr: true)
     }
 

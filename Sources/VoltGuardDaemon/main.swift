@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import VoltGuardCore
+import VoltGuardDaemonKit
 
 private func sysctlString(_ name: String) -> String {
     var size = 0

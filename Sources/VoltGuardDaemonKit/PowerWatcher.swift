@@ -3,10 +3,17 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 
+public protocol PowerWatching: AnyObject, Sendable {
+    var isOperational: Bool { get }
+    @discardableResult
+    func start() -> Bool
+    func stop()
+}
+
 /// Watches macOS system sleep/wake events via `IORegisterForSystemPower`
-/// AND battery/AC power-source transitions via `IOPSNotificationCreateRunLoopSource`
-/// on a single dedicated CFRunLoop thread (zero polling overhead).
-final class PowerWatcher: @unchecked Sendable {
+/// and battery/AC power-source transitions via `IOPSNotificationCreateRunLoopSource`
+/// on a single dedicated CFRunLoop thread.
+public final class PowerWatcher: PowerWatching, @unchecked Sendable {
     private enum IOMessage {
         static let canSystemSleep: UInt32 = 0xE000_0270
         static let systemWillSleep: UInt32 = 0xE000_0280
@@ -29,13 +36,13 @@ final class PowerWatcher: @unchecked Sendable {
     private var startSemaphore: DispatchSemaphore?
     private var stopSemaphore: DispatchSemaphore?
 
-    var isOperational: Bool {
+    public var isOperational: Bool {
         lock.lock()
         defer { lock.unlock() }
         return operational
     }
 
-    init(
+    public init(
         onWillSleep: @escaping @Sendable () -> Void,
         onWake: @escaping @Sendable () -> Void,
         onPowerSourceChanged: (@Sendable () -> Void)? = nil
@@ -45,10 +52,8 @@ final class PowerWatcher: @unchecked Sendable {
         self.onPowerSourceChanged = onPowerSourceChanged
     }
 
-    /// Starts the power watcher thread and waits (up to 2s) for sleep/wake registration readiness.
-    /// Returns `true` only if `IORegisterForSystemPower` succeeded and the run loop is active.
     @discardableResult
-    func start() -> Bool {
+    public func start() -> Bool {
         lock.lock()
         guard thread == nil && !stopped else {
             let ready = operational
@@ -82,7 +87,7 @@ final class PowerWatcher: @unchecked Sendable {
         sem?.signal()
     }
 
-    func stop() {
+    public func stop() {
         lock.lock()
         stopped = true
         let rl = runLoop
@@ -137,7 +142,6 @@ final class PowerWatcher: @unchecked Sendable {
         let runLoopSource = IONotificationPortGetRunLoopSource(notifyPortRef).takeUnretainedValue()
         CFRunLoopAddSource(currentRL, runLoopSource, .defaultMode)
 
-        // Also attach IOKit power-source change notification on this exact same CFRunLoop
         let psSource: CFRunLoopSource? = IOPSNotificationCreateRunLoopSource(
             powerSourceChangedCallback,
             refCon

@@ -1,13 +1,13 @@
 import Foundation
 import VoltGuardCore
 
-enum IPCServerError: Error, LocalizedError {
+public enum IPCServerError: Error, LocalizedError {
     case socketCreateFailed(Int32)
     case socketPathTooLong(String)
     case bindFailed(Int32, String)
     case listenFailed(Int32)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .socketCreateFailed(let code):
             return "socket() failed: \(String(cString: strerror(code))) (errno \(code))"
@@ -22,13 +22,14 @@ enum IPCServerError: Error, LocalizedError {
 }
 
 /// Non-blocking, event-driven (kqueue via DispatchSourceRead) keep-alive Unix domain socket IPC server.
-/// Supports both persistent connections (VoltGuardApp, multi-command CLI) and one-shot connections.
-final class IPCServer: @unchecked Sendable {
+public final class IPCServer: @unchecked Sendable {
     private static let maxRequestBytes = 256 * 1024
     private static let maxOutboundBytes = 1024 * 1024
     private static let maxClients = 64
 
     private let socketPath: String
+    private let socketMode: mode_t
+    private let authorizeMutation: (@Sendable (uid_t, gid_t) -> Bool)?
     private let handler: @Sendable (IPCCommand) -> Data
     private let ioQueue = DispatchQueue(label: "com.voltguard.daemon.ipc.io", qos: .userInteractive)
 
@@ -68,7 +69,7 @@ final class IPCServer: @unchecked Sendable {
     }
 
     private static func checkRootOrAdmin(uid: uid_t, gid: gid_t) -> Bool {
-        if uid == 0 || gid == 80 { return true } // root or macOS admin group
+        if uid == 0 || gid == 80 { return true }
 
         var pwd = passwd()
         var resultPtr: UnsafeMutablePointer<passwd>?
@@ -101,21 +102,28 @@ final class IPCServer: @unchecked Sendable {
         return false
     }
 
-    private static func isAuthorizedForMutation(_ conn: ClientConnection) -> Bool {
+    private func isAuthorizedForMutation(_ conn: ClientConnection) -> Bool {
+        if let authorizeMutation {
+            return authorizeMutation(conn.peerUid, conn.peerGid)
+        }
         if conn.isRootOrAdmin { return true }
-        if let consoleUid = activeConsoleUid(), conn.peerUid == consoleUid { return true }
+        if let consoleUid = Self.activeConsoleUid(), conn.peerUid == consoleUid { return true }
         return false
     }
 
-    init(
+    public init(
         socketPath: String = VoltGuardPaths.socketPath,
+        socketMode: mode_t = 0o666,
+        authorizeMutation: (@Sendable (uid_t, gid_t) -> Bool)? = nil,
         handler: @escaping @Sendable (IPCCommand) -> Data
     ) {
         self.socketPath = socketPath
+        self.socketMode = socketMode
+        self.authorizeMutation = authorizeMutation
         self.handler = handler
     }
 
-    func start() throws {
+    public func start() throws {
         _ = unlink(socketPath)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -126,7 +134,6 @@ final class IPCServer: @unchecked Sendable {
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-        // Make listening socket non-blocking for kqueue DispatchSourceRead
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
@@ -159,9 +166,8 @@ final class IPCServer: @unchecked Sendable {
             throw IPCServerError.bindFailed(err, socketPath)
         }
 
-        // Allow non-root Menu Bar app and voltguard CLI to connect seamlessly.
-        if chmod(socketPath, 0o666) != 0 {
-            DaemonLogger.warn("chmod 0666 \(socketPath) failed: \(String(cString: strerror(errno)))")
+        if chmod(socketPath, socketMode) != 0 {
+            DaemonLogger.warn("chmod \(String(socketMode, radix: 8)) \(socketPath) failed: \(String(cString: strerror(errno)))")
         }
 
         guard listen(fd, 32) == 0 else {
@@ -186,10 +192,10 @@ final class IPCServer: @unchecked Sendable {
             source.resume()
         }
 
-        DaemonLogger.info("IPC server listening on \(socketPath) (mode 0666, kqueue keep-alive)")
+        DaemonLogger.info("IPC server listening on \(socketPath) (kqueue keep-alive)")
     }
 
-    func stop() {
+    public func stop() {
         ioQueue.sync {
             guard running else { return }
             running = false
@@ -216,8 +222,6 @@ final class IPCServer: @unchecked Sendable {
         _ = unlink(socketPath)
         DaemonLogger.info("IPC server stopped and unlinked \(socketPath)")
     }
-
-    // MARK: - ioQueue-only Methods
 
     private func acceptPendingClients() {
         guard running, serverFd >= 0 else { return }
@@ -299,8 +303,6 @@ final class IPCServer: @unchecked Sendable {
                 let n = Darwin.read(fd, buffer.baseAddress!, buffer.count)
                 if n > 0 {
                     conn.readBuffer.append(buffer.baseAddress!, count: n)
-                    // Extract complete newline-delimited frames incrementally so coalesced frames
-                    // are processed cleanly and buffer size is bounded per frame.
                     while let lineData = conn.readBuffer.popNewlineFrame() {
                         if !lineData.isEmpty {
                             if !processLine(lineData, conn: conn) {
@@ -327,7 +329,6 @@ final class IPCServer: @unchecked Sendable {
         }
 
         if !shouldClose && hitEOF {
-            // Drain any remaining complete newline-delimited frames first, then at most one trailing fragment
             while let lineData = conn.readBuffer.popNewlineFrame() {
                 if !lineData.isEmpty {
                     if !processLine(lineData, conn: conn) {
@@ -348,7 +349,6 @@ final class IPCServer: @unchecked Sendable {
                     shouldClose = true
                 } else {
                     conn.closeAfterWrite = true
-                    // Stop monitoring EOF on readSource while writeSource finishes draining the reply.
                     if let rs = conn.readSource {
                         conn.readSource = nil
                         rs.cancel()
@@ -367,7 +367,7 @@ final class IPCServer: @unchecked Sendable {
         let payload: Data
         do {
             let command = try VoltGuardCodec.decodeCommand(from: lineData)
-            if command.isMutating && !Self.isAuthorizedForMutation(conn) {
+            if command.isMutating && !isAuthorizedForMutation(conn) {
                 DaemonLogger.warn("Rejected unauthorized mutating IPC command from uid=\(conn.peerUid)")
                 let errResp = IPCResponse(ok: false, error: "Unauthorized peer (uid \(conn.peerUid))")
                 payload = VoltGuardCodec.encodeResponse(errResp, appendNewline: true)
@@ -382,8 +382,6 @@ final class IPCServer: @unchecked Sendable {
         return enqueueWrite(conn: conn, payload: payload)
     }
 
-    /// Non-blocking outbound write with per-connection buffer + DispatchSourceWrite so a stalled
-    /// client can never block `ioQueue` or unrelated IPC clients.
     private func enqueueWrite(conn: ClientConnection, payload: Data) -> Bool {
         guard conn.writeBuffer.count + payload.count <= Self.maxOutboundBytes else {
             return false

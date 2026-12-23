@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "VoltGuardCore", targets: ["VoltGuardCore"]),
+        .library(name: "VoltGuardDaemonKit", targets: ["VoltGuardDaemonKit"]),
         .executable(name: "voltguardd", targets: ["VoltGuardDaemon"]),
         .executable(name: "voltguard", targets: ["VoltGuardCLI"]),
         .executable(name: "VoltGuardApp", targets: ["VoltGuardApp"]),
@@ -26,11 +27,22 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),
+                .linkedFramework("Security"),
+            ]
+        ),
+        .target(
+            name: "VoltGuardDaemonKit",
+            dependencies: ["VoltGuardCore"],
+            path: "Sources/VoltGuardDaemonKit",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("Foundation"),
             ]
         ),
         .executableTarget(
             name: "VoltGuardDaemon",
-            dependencies: ["VoltGuardCore"],
+            dependencies: ["VoltGuardCore", "VoltGuardDaemonKit"],
+            path: "Sources/VoltGuardDaemon",
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),
@@ -54,6 +66,10 @@ let package = Package(
         .testTarget(
             name: "VoltGuardCoreTests",
             dependencies: ["VoltGuardCore"]
+        ),
+        .testTarget(
+            name: "VoltGuardDaemonTests",
+            dependencies: ["VoltGuardCore", "VoltGuardDaemonKit"]
         ),
     ]
 )

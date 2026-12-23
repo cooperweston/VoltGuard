@@ -79,6 +79,28 @@ public enum IPCError: Error, LocalizedError, Sendable {
 
 // MARK: - Low-level Unix Socket Helpers
 
+public extension Data {
+    mutating func consumeLeadingBytes(_ count: Int, compactThreshold: Int = 4096) {
+        guard count > 0 else { return }
+        if count >= self.count {
+            self = Data()
+            return
+        }
+        removeFirst(count)
+        if startIndex >= compactThreshold {
+            self = Data(self)
+        }
+    }
+
+    mutating func popNewlineFrame(compactThreshold: Int = 4096) -> Data? {
+        guard let nlIndex = firstIndex(of: 0x0A) else { return nil }
+        let frame = Data(self[startIndex..<nlIndex])
+        let consumed = distance(from: startIndex, to: nlIndex) + 1
+        consumeLeadingBytes(consumed, compactThreshold: compactThreshold)
+        return frame
+    }
+}
+
 private func openUnixSocket(path: String, timeoutSeconds: Double) throws -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else {
@@ -147,9 +169,7 @@ private func writeAll(fd: Int32, payload: Data) throws -> Int {
 }
 
 private func readLine(fd: Int32, leftover: inout Data) throws -> Data {
-    if let nl = leftover.firstIndex(of: 0x0A) {
-        let line = Data(leftover[leftover.startIndex..<nl])
-        leftover.removeSubrange(leftover.startIndex...nl)
+    if let line = leftover.popNewlineFrame() {
         return line
     }
 

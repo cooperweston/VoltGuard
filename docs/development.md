@@ -88,6 +88,12 @@ swift scripts/generate-icon.swift Resources/VoltGuard.icns
 ./scripts/mov-to-gif.sh /path/to/recording.mov docs/media/demo.gif 420
 ```
 
-Set `VOLTGUARD_CODESIGN_IDENTITY="Developer ID Application: ..."` and `VOLTGUARD_INSTALLER_IDENTITY="Developer ID Installer: ..."` to sign builds with your own certificates instead of ad-hoc signing. Pushing a version tag (`vX.Y.Z`) matching `VoltGuardPaths.version` in [`Models.swift`](../Sources/VoltGuardCore/Models.swift) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml) on Intel and Apple silicon runners.
+Set `VOLTGUARD_CODESIGN_IDENTITY="Developer ID Application: ..."` and `VOLTGUARD_INSTALLER_IDENTITY="Developer ID Installer: ..."` to sign builds with your own certificates instead of ad-hoc signing.
 
 </details>
+
+## Publishing a release
+
+Bump `VoltGuardPaths.version` in [Models.swift](../Sources/VoltGuardCore/Models.swift) to a higher stable `X.Y.Z` and merge into `main`. Include a `## [X.Y.Z] - YYYY-MM-DD` entry in [CHANGELOG.md](../CHANGELOG.md) for curated notes. Otherwise the [release workflow](../.github/workflows/release.yml) lists non-merge commit titles since the previous stable tag.
+
+The workflow pushes the changelog and tag together, builds and tests both architectures from that tag, then publishes after checksum verification. If a build fails, rerun the workflow for that push. Manual tag pushes still trigger releases. Pull requests and manual workflow dispatches only build and test.

@@ -63,6 +63,17 @@ jobs:
           printf 'allow_mismatch=%s\n' "${ALLOW_MISMATCH}" >> "$GITHUB_OUTPUT"
           echo "Resolved version: ${RAW_VERSION} (source: ${SOURCE_VERSION}, dry-run mismatch allowed: ${ALLOW_MISMATCH})"
 
+      - name: Select newest Xcode 26+ if available
+        shell: bash
+        run: |
+          XCODE_26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "${XCODE_26}" && -d "${XCODE_26}/Contents/Developer" ]]; then
+            echo "Selecting ${XCODE_26}"
+            sudo xcode-select -s "${XCODE_26}/Contents/Developer"
+          else
+            echo "Using default Xcode ($(xcode-select -p))"
+          fi
+
       - name: Show Swift toolchain
         run: swift --version
 

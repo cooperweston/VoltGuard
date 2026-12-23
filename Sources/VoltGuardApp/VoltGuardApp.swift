@@ -430,11 +430,15 @@ private final class VoltGuardPanel: NSPanel {
 /// dedicated opaque backing view when Reduce Transparency is enabled.
 private final class AppearanceAwarePopoverContainer: NSView {
     private static var popoverCornerRadius: CGFloat {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) { return 22 }
+        #endif
         return 14
     }
 
+    #if compiler(>=6.2)
     private var glassEffectViewStorage: AnyObject?
+    #endif
     private var legacyEffectView: NSVisualEffectView?
     private let opaqueBackdropView: NSView
     private weak var embeddedContentView: NSView?
@@ -454,6 +458,8 @@ private final class AppearanceAwarePopoverContainer: NSView {
         opaqueBackdropView.isHidden = true
         addSubview(opaqueBackdropView)
 
+        var configuredGlass = false
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             // Native macOS 26 Tahoe Liquid Glass (same frosted refractive surface & specular rim as Sound / OneDrive)
             layer?.masksToBounds = false
@@ -463,7 +469,10 @@ private final class AppearanceAwarePopoverContainer: NSView {
             glass.autoresizingMask = [.width, .height]
             addSubview(glass)
             self.glassEffectViewStorage = glass
-        } else {
+            configuredGlass = true
+        }
+        #endif
+        if !configuredGlass {
             layer?.cornerRadius = radius
             layer?.cornerCurve = .continuous
             layer?.masksToBounds = true
@@ -497,6 +506,7 @@ private final class AppearanceAwarePopoverContainer: NSView {
 
     private func attachEmbeddedContent(reduceTransparency: Bool) {
         guard let content = embeddedContentView else { return }
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = glassEffectViewStorage as? NSGlassEffectView {
             if reduceTransparency {
                 if glass.contentView === content {
@@ -514,20 +524,23 @@ private final class AppearanceAwarePopoverContainer: NSView {
                     glass.contentView = content
                 }
             }
-        } else {
-            if content.superview !== self {
-                content.frame = bounds
-                addSubview(content)
-            }
+            return
+        }
+        #endif
+        if content.superview !== self {
+            content.frame = bounds
+            addSubview(content)
         }
     }
 
     override func layout() {
         super.layout()
         opaqueBackdropView.frame = bounds
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = glassEffectViewStorage as? NSGlassEffectView {
             glass.frame = bounds
         }
+        #endif
         legacyEffectView?.frame = bounds
         embeddedContentView?.frame = bounds
     }
@@ -542,6 +555,7 @@ private final class AppearanceAwarePopoverContainer: NSView {
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *), let glass = self.glassEffectViewStorage as? NSGlassEffectView {
                 glass.isHidden = reduceTransparency
                 self.opaqueBackdropView.isHidden = !reduceTransparency
@@ -555,17 +569,18 @@ private final class AppearanceAwarePopoverContainer: NSView {
                     self.opaqueBackdropView.layer?.borderWidth = 0
                 }
                 self.attachEmbeddedContent(reduceTransparency: reduceTransparency)
-            } else {
-                self.legacyEffectView?.isHidden = reduceTransparency
-                self.opaqueBackdropView.isHidden = !reduceTransparency
-                if reduceTransparency {
-                    self.opaqueBackdropView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-                }
-                self.layer?.borderWidth = highContrast ? 1.0 : 0.5
-                self.layer?.borderColor = NSColor.separatorColor
-                    .withAlphaComponent(highContrast ? 0.85 : 0.45)
-                    .cgColor
+                return
             }
+            #endif
+            self.legacyEffectView?.isHidden = reduceTransparency
+            self.opaqueBackdropView.isHidden = !reduceTransparency
+            if reduceTransparency {
+                self.opaqueBackdropView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            }
+            self.layer?.borderWidth = highContrast ? 1.0 : 0.5
+            self.layer?.borderColor = NSColor.separatorColor
+                .withAlphaComponent(highContrast ? 0.85 : 0.45)
+                .cgColor
         }
     }
 }

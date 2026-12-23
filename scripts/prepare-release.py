@@ -1,4 +1,4 @@
-"""Prepare a stable release from a fully fetched main checkout."""
+"""Prepare a stable release from a pull request or merged main commit."""
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -14,7 +14,7 @@ def version_at(ref):
     return re.search(r'public static let version = "([^"]+)"', source)[1]
 
 
-def prepare(before):
+def prepare(before, mode):
     version = version_at("HEAD")
     if version == version_at(before):
         return
@@ -25,20 +25,17 @@ def prepare(before):
     tags = git("tag", "--merged", "HEAD", "--sort=-version:refname").splitlines()
     previous = next(t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t))
     if git("tag", "--list", tag):
-        # A rerun after the atomic push may already have the changelog commit.
-        commit = git("rev-list", "-1", tag)
-        if commit != git("rev-parse", "HEAD") and (
-            git("rev-parse", tag + "^") != git("rev-parse", "HEAD")
-            or git("diff", "--name-only", "HEAD", tag) != "CHANGELOG.md"
-        ):
-            raise SystemExit(f"{tag} already points to another release")
-        return tag
+        if mode == "main" and git("rev-list", "-1", tag) == git("rev-parse", "HEAD"):
+            return tag
+        raise SystemExit(f"{tag} already exists")
     if tuple(map(int, version.split("."))) <= tuple(map(int, previous[1:].split("."))):
         raise SystemExit(f"{tag} must be newer than {previous}")
 
     path = Path("CHANGELOG.md")
     text = path.read_text()
     if not re.search(rf"^## \[{re.escape(version)}\](?: |$)", text, re.M):
+        if mode != "branch":
+            raise SystemExit(f"Add a CHANGELOG.md entry for [{version}] before releasing")
         subjects = git("log", "--no-merges", "--format=%s", f"{previous}..HEAD")
         date = datetime.now(timezone.utc).date()
         notes = f"## [{version}] - {date}\n\n### Changes\n"
@@ -48,10 +45,14 @@ def prepare(before):
         git("add", "CHANGELOG.md")
         git("commit", "-m", f"docs(changelog): record {tag}")
 
-    git("push", "--atomic", "origin", "HEAD:refs/heads/main", f"HEAD:refs/tags/{tag}")
-    return tag
+        git("push", "origin", "HEAD:refs/heads/" + sys.argv[3])
+        return git("rev-parse", "HEAD")
+
+    if mode == "main":
+        git("push", "origin", f"HEAD:refs/tags/{tag}")
+        return tag
 
 
 if __name__ == "__main__":
     import sys
-    print(prepare(sys.argv[1]) or "")
+    print(prepare(sys.argv[1], sys.argv[2]) or "")

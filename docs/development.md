@@ -94,6 +94,6 @@ Set `VOLTGUARD_CODESIGN_IDENTITY="Developer ID Application: ..."` and `VOLTGUARD
 
 ## Publishing a release
 
-Bump `VoltGuardPaths.version` in [Models.swift](../Sources/VoltGuardCore/Models.swift) to a higher stable `X.Y.Z` and merge into `main`. Include a `## [X.Y.Z] - YYYY-MM-DD` entry in [CHANGELOG.md](../CHANGELOG.md) for curated notes. Otherwise the [release workflow](../.github/workflows/release.yml) lists non-merge commit titles since the previous stable tag.
+Bump `VoltGuardPaths.version` in [Models.swift](../Sources/VoltGuardCore/Models.swift) to a higher stable `X.Y.Z` and open a pull request into `main`. Include a `## [X.Y.Z] - YYYY-MM-DD` entry in [CHANGELOG.md](../CHANGELOG.md) for curated notes. Otherwise the [release workflow](../.github/workflows/release.yml) lists non-merge commit titles since the previous stable tag.
 
-The workflow pushes the changelog and tag together, builds and tests both architectures from that tag, then publishes after checksum verification. If a build fails, rerun the workflow for that push. Manual tag pushes still trigger releases. Pull requests and manual workflow dispatches only build and test.
+The workflow commits missing entries to same-repository pull request branches. Fork contributors must include their own entry. After merge, the workflow tags the merged commit, builds and tests both architectures from that tag, then publishes after checksum verification. If a build fails, rerun the workflow for that push. Manual tag pushes still trigger releases. Pull requests and manual workflow dispatches never publish.

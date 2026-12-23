@@ -131,9 +131,10 @@ struct SettingsTabView: View {
                             Text("v\(update.latestVersion)")
                                 .monospacedDigit()
                                 .foregroundStyle(Color.accentColor)
-                            Button("Download…") {
-                                viewModel.openUpdateDownload()
+                            Button(model.installingUpdate ? "Updating…" : "Update Now") {
+                                viewModel.installUpdate()
                             }
+                            .disabled(model.installingUpdate)
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }

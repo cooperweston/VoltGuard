@@ -49,6 +49,8 @@ On Intel, turn off **Optimized Battery Charging** in **System Settings -> Batter
 
 ### Update and uninstall
 
+Choose **Update Now** in the banner or Software Updates settings. VoltGuard checks the package against the release SHA-256 manifest, asks for administrator permission, and restarts with your settings intact.
+
 Run `voltguard update` to install the latest verified release in place (`--check`, `--from-source`, and `--force` are also supported). The menu bar app can also check GitHub Releases every 6 hours under **Settings -> General -> Software Updates** with no telemetry sent.
 
 Uninstall restores charging defaults and removes all binaries, the app bundle, Login Items, and launchd plists:

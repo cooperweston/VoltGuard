@@ -12,22 +12,6 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
     public var topUpReachedFullAt: Date?
     public var lastCalibrationOutcome: CalibrationOutcome
     public var lastCalibrationEndedAt: Date?
-    /// Cumulative estimated equivalent full battery cycles spared since install.
-    public var estimatedCyclesSaved: Double
-    /// Cumulative hours protected on AC power below 100% since install.
-    public var protectedHoursOnAC: Double
-    public var savingsTrackingSince: Date?
-    public var lastSavingsSampleAt: Date?
-    public var lastSavingsCapacityMah: Int?
-    public var lastSavingsHourlyRate: Double
-    public var lastSavingsWearRatio: Double
-
-    public mutating func resetSavingsBaseline() {
-        lastSavingsSampleAt = nil
-        lastSavingsCapacityMah = nil
-        lastSavingsHourlyRate = 0
-        lastSavingsWearRatio = 0
-    }
 
     public init(
         sailingHolding: Bool = false,
@@ -39,14 +23,7 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
         lastFiredScheduleOccurrences: [String: String] = [:],
         topUpReachedFullAt: Date? = nil,
         lastCalibrationOutcome: CalibrationOutcome = .none,
-        lastCalibrationEndedAt: Date? = nil,
-        estimatedCyclesSaved: Double = 0,
-        protectedHoursOnAC: Double = 0,
-        savingsTrackingSince: Date? = nil,
-        lastSavingsSampleAt: Date? = nil,
-        lastSavingsCapacityMah: Int? = nil,
-        lastSavingsHourlyRate: Double = 0,
-        lastSavingsWearRatio: Double = 0
+        lastCalibrationEndedAt: Date? = nil
     ) {
         self.sailingHolding = sailingHolding
         self.heatPaused = heatPaused
@@ -58,20 +35,12 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
         self.topUpReachedFullAt = topUpReachedFullAt
         self.lastCalibrationOutcome = lastCalibrationOutcome
         self.lastCalibrationEndedAt = lastCalibrationEndedAt
-        self.estimatedCyclesSaved = estimatedCyclesSaved
-        self.protectedHoursOnAC = protectedHoursOnAC
-        self.savingsTrackingSince = savingsTrackingSince
-        self.lastSavingsSampleAt = lastSavingsSampleAt
-        self.lastSavingsCapacityMah = lastSavingsCapacityMah
-        self.lastSavingsHourlyRate = lastSavingsHourlyRate
-        self.lastSavingsWearRatio = lastSavingsWearRatio
     }
 
     private enum CodingKeys: String, CodingKey {
         case sailingHolding, heatPaused, pausedBaselineSoc, lastAppliedInhibitoryBclm
         case lastScheduleMinuteKey, lastScheduleEvaluationAt, lastFiredScheduleOccurrences
         case topUpReachedFullAt, lastCalibrationOutcome, lastCalibrationEndedAt
-        case estimatedCyclesSaved, protectedHoursOnAC, savingsTrackingSince
     }
 
     public init(from decoder: Decoder) throws {
@@ -86,14 +55,6 @@ public struct ControllerRuntimeState: Codable, Sendable, Equatable {
         self.topUpReachedFullAt = try c.decodeIfPresent(Date.self, forKey: .topUpReachedFullAt)
         self.lastCalibrationOutcome = try c.decodeIfPresent(CalibrationOutcome.self, forKey: .lastCalibrationOutcome) ?? .none
         self.lastCalibrationEndedAt = try c.decodeIfPresent(Date.self, forKey: .lastCalibrationEndedAt)
-        self.estimatedCyclesSaved = try c.decodeIfPresent(Double.self, forKey: .estimatedCyclesSaved) ?? 0
-        self.protectedHoursOnAC = try c.decodeIfPresent(Double.self, forKey: .protectedHoursOnAC) ?? 0
-        self.savingsTrackingSince = try c.decodeIfPresent(Date.self, forKey: .savingsTrackingSince)
-        // Transient sampling baselines are intentionally never restored across daemon restarts.
-        self.lastSavingsSampleAt = nil
-        self.lastSavingsCapacityMah = nil
-        self.lastSavingsHourlyRate = 0
-        self.lastSavingsWearRatio = 0
     }
 }
 
@@ -166,10 +127,9 @@ public struct BatteryController: Sendable {
         backend: ChargeControlBackend = .intelBCLM,
         isSleeping: Bool = false,
         now: Date = Date(),
-        calendar: Calendar = .current,
-        applySavings: Bool = true
+        calendar: Calendar = .current
     ) -> ControllerDecision {
-        var decision = evaluateCore(
+        evaluateCore(
             telemetry: telemetry,
             config: config,
             state: state,
@@ -179,105 +139,6 @@ public struct BatteryController: Sendable {
             now: now,
             calendar: calendar
         )
-        if applySavings {
-            Self.updateSavingsStats(
-                telemetry: telemetry,
-                decision: &decision,
-                hardwareEnforced: true,
-                now: now
-            )
-        }
-        return decision
-    }
-
-    /// Heuristic estimate of cumulative equivalent full battery cycles spared since install.
-    ///
-    /// Assumptions (heuristic wear-relief model, not a direct electrochemical measurement):
-    /// 1. High-voltage float & trickle micro-cycle stress avoided while held below 98% on wall power
-    ///    (baseline `0.018` equiv. cycles/hr scaled by SoC relief, plus `0.002`/hr in Sailing Mode and
-    ///    `0.006`/hr while Heat Protection is actively pausing charging).
-    /// 2. Reduced cyclic wear per partial charge capped below 100% (`ΔmAh / designCapacityMah` scaled by
-    ///    up to `0.75` based on limit reduction below 100%).
-    ///
-    /// Callers enforcing hardware limits must pass `hardwareEnforced: false` whenever `BCLM` verification
-    /// fails so unapplied protection is never credited.
-    public static func updateSavingsStats(
-        telemetry: BatteryTelemetry,
-        decision: inout ControllerDecision,
-        hardwareEnforced: Bool = true,
-        now: Date
-    ) {
-        if decision.updatedState.savingsTrackingSince == nil {
-            decision.updatedState.savingsTrackingSince = now
-        }
-        guard telemetry.isSampleValid && telemetry.hasSocReading else {
-            decision.updatedState.resetSavingsBaseline()
-            return
-        }
-
-        let cfg = decision.updatedConfig
-        let prevAt = decision.updatedState.lastSavingsSampleAt
-        let prevCap = decision.updatedState.lastSavingsCapacityMah
-        let prevHourlyRate = decision.updatedState.lastSavingsHourlyRate
-        let prevWearRatio = decision.updatedState.lastSavingsWearRatio
-
-        let protectedActive = hardwareEnforced
-            && cfg.enabled
-            && !cfg.topUpActive
-            && !cfg.calibration.isActive
-            && (decision.targetBclm < 100 || !decision.targetChargingEnabled || decision.targetFirmwareActive)
-
-        let currentHourlyRate: Double
-        if protectedActive && telemetry.externalConnected && telemetry.uiSoc < 98 {
-            let voltageRelief = max(0.0, min(1.25, Double(98 - telemetry.uiSoc) / 18.0))
-            var rate = 0.018 * voltageRelief
-            if decision.updatedState.sailingHolding {
-                rate += 0.002
-            }
-            if decision.updatedState.heatPaused {
-                rate += 0.006
-            }
-            currentHourlyRate = rate
-        } else {
-            currentHourlyRate = 0
-        }
-
-        let currentWearRatio: Double = (protectedActive && cfg.chargeLimitUI < 100)
-            ? min(0.75, Double(100 - cfg.chargeLimitUI) * 0.0275)
-            : 0
-
-        if let prevAt {
-            let dt = now.timeIntervalSince(prevAt)
-            if dt > 0 && dt <= 86_400 {
-                // 1. Avoided high-SoC float & trickle wear on wall power: credit only when protection
-                //    was already active on AC at the start of the interval and remains active now.
-                if prevHourlyRate > 0 && currentHourlyRate > 0 {
-                    let hours = dt / 3600.0
-                    decision.updatedState.estimatedCyclesSaved += hours * prevHourlyRate
-                    decision.updatedState.protectedHoursOnAC += hours
-                }
-
-                // 2. Reduced cyclic wear on partial charges capped below 100%
-                if prevWearRatio > 0
-                    && currentWearRatio > 0
-                    && telemetry.designCapacityMah > 0
-                    && telemetry.currentCapacityMah > 0,
-                   let prevCap, prevCap > 0 {
-                    let deltaMah = telemetry.currentCapacityMah - prevCap
-                    if deltaMah > 0 && deltaMah < telemetry.designCapacityMah {
-                        let equivCyclesCharged = Double(deltaMah) / Double(telemetry.designCapacityMah)
-                        decision.updatedState.estimatedCyclesSaved += equivCyclesCharged * prevWearRatio
-                    }
-                }
-            }
-        }
-
-        decision.updatedState.lastSavingsSampleAt = now
-        decision.updatedState.lastSavingsHourlyRate = currentHourlyRate
-        decision.updatedState.lastSavingsWearRatio = currentWearRatio
-        decision.updatedState.lastSavingsCapacityMah = telemetry.currentCapacityMah > 0
-            ? telemetry.currentCapacityMah
-            : nil
     }
 
     private func evaluateCore(
@@ -792,68 +653,12 @@ public struct BatteryController: Sendable {
         }
     }
 
-    // MARK: - Fast TimeZone Offset Cache & ASCII Formatters
+    // MARK: - Date Components & Status Note Formatting
 
-    private final class TimeZoneOffsetCache: @unchecked Sendable {
-        static let shared = TimeZoneOffsetCache()
-        private let lock = NSLock()
-        private var lastTzId: String = ""
-        private var lastQuarterHour: Int64 = Int64.min
-        private var lastOffset: Int = 0
-
-        @inline(__always)
-        func secondsFromGMT(for now: Date, timeZone: TimeZone) -> Int {
-            let sec = Int64(floor(now.timeIntervalSince1970))
-            let qh = sec / 900
-            let tzId = timeZone.identifier
-            lock.lock()
-            if qh == lastQuarterHour && tzId == lastTzId {
-                let off = lastOffset
-                lock.unlock()
-                return off
-            }
-            lock.unlock()
-
-            let off = timeZone.secondsFromGMT(for: now)
-            lock.lock()
-            lastTzId = tzId
-            lastQuarterHour = qh
-            lastOffset = off
-            lock.unlock()
-            return off
-        }
-    }
-
-    @inline(__always)
     private static func dateComponents(
         for date: Date,
         calendar: Calendar
     ) -> (year: Int, month: Int, day: Int, hour: Int, minute: Int, weekday: Int)? {
-        if calendar.identifier == .gregorian {
-            let tzOffset = TimeZoneOffsetCache.shared.secondsFromGMT(for: date, timeZone: calendar.timeZone)
-            let localSec = Int64(floor(date.timeIntervalSince1970)) + Int64(tzOffset)
-            var days = localSec / 86_400
-            var rem = localSec % 86_400
-            if rem < 0 {
-                rem += 86_400
-                days -= 1
-            }
-            let hour = Int(rem / 3600)
-            let minute = Int((rem % 3600) / 60)
-            let weekday = Int(((days + 4) % 7 + 7) % 7) + 1
-
-            let z = days + 719_468
-            let era = (z >= 0 ? z : z - 146_096) / 146_097
-            let doe = z - era * 146_097
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
-            let y = yoe + era * 400
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-            let mp = (5 * doy + 2) / 153
-            let day = Int(doy - (153 * mp + 2) / 5 + 1)
-            let month = Int(mp < 10 ? mp + 3 : mp - 9)
-            let year = Int(y + (month <= 2 ? 1 : 0))
-            return (year, month, day, hour, minute, weekday)
-        }
         let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: date)
         guard let y = comps.year, let mo = comps.month, let d = comps.day,
               let h = comps.hour, let mi = comps.minute, let w = comps.weekday else {
@@ -862,103 +667,19 @@ public struct BatteryController: Sendable {
         return (y, mo, d, h, mi, w)
     }
 
-    private struct FastASCIIBuilder {
-        var ptr: UnsafeMutablePointer<UInt8>
-        var len: Int = 0
-
-        @inline(__always) mutating func append(_ s: StaticString) {
-            let n = s.utf8CodeUnitCount
-            memcpy(ptr.advanced(by: len), s.utf8Start, n)
-            len &+= n
-        }
-
-        @inline(__always) mutating func appendInt(_ value: Int) {
-            var v = value
-            if v < 0 {
-                ptr[len] = 0x2D
-                len &+= 1
-                v = -v
-            }
-            if v < 10 {
-                ptr[len] = UInt8(0x30 &+ v)
-                len &+= 1
-            } else if v < 100 {
-                ptr[len] = UInt8(0x30 &+ (v / 10))
-                ptr[len &+ 1] = UInt8(0x30 &+ (v % 10))
-                len &+= 2
-            } else {
-                let start = len
-                var x = v
-                while x > 0 {
-                    ptr[len] = UInt8(0x30 &+ (x % 10))
-                    len &+= 1
-                    x /= 10
-                }
-                var lo = start
-                var hi = len &- 1
-                while lo < hi {
-                    let t = ptr[lo]; ptr[lo] = ptr[hi]; ptr[hi] = t
-                    lo &+= 1; hi &-= 1
-                }
-            }
-        }
-    }
-
-    @inline(__always)
     private static func makeSailingNote(external: Bool, lower: Int, upper: Int, uiSoc: Int) -> String {
-        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 96) { buf in
-            var b = FastASCIIBuilder(ptr: buf.baseAddress!)
-            if external {
-                b.append("Sailing on wall power (")
-                b.appendInt(lower)
-                b.append("%–")
-                b.appendInt(upper)
-                b.append("%, currently ")
-                b.appendInt(uiSoc)
-                b.append("%).")
-            } else {
-                b.append("Running on battery (")
-                b.appendInt(uiSoc)
-                b.append("%); sailing resumes charging at ")
-                b.appendInt(lower)
-                b.append("%.")
-            }
-            return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
+        if external {
+            return "Sailing on wall power (\(lower)%–\(upper)%, currently \(uiSoc)%)."
         }
+        return "Running on battery (\(uiSoc)%); sailing resumes charging at \(lower)%."
     }
 
-    @inline(__always)
     private static func formatMinuteKey(year: Int, month: Int, day: Int, hour: Int, minute: Int) -> String {
-        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { buf in
-            let y = max(0, min(9999, year))
-            buf[0] = UInt8(48 + (y / 1000) % 10)
-            buf[1] = UInt8(48 + (y / 100) % 10)
-            buf[2] = UInt8(48 + (y / 10) % 10)
-            buf[3] = UInt8(48 + y % 10)
-            buf[4] = 45
-            buf[5] = UInt8(48 + (month / 10) % 10)
-            buf[6] = UInt8(48 + month % 10)
-            buf[7] = 45
-            buf[8] = UInt8(48 + (day / 10) % 10)
-            buf[9] = UInt8(48 + day % 10)
-            buf[10] = 45
-            buf[11] = UInt8(48 + (hour / 10) % 10)
-            buf[12] = UInt8(48 + hour % 10)
-            buf[13] = 45
-            buf[14] = UInt8(48 + (minute / 10) % 10)
-            buf[15] = UInt8(48 + minute % 10)
-            return String(decoding: UnsafeBufferPointer(start: buf.baseAddress, count: 16), as: UTF8.self)
-        }
+        String(format: "%04d-%02d-%02d-%02d-%02d", max(0, min(9999, year)), month, day, hour, minute)
     }
 
-    @inline(__always)
     private static func formatOneDecimal(_ value: Double) -> String {
-        let scaled = Int((value * 10.0).rounded())
-        let negative = scaled < 0
-        let mag = abs(scaled)
-        let whole = mag / 10
-        let frac = mag % 10
-        return negative ? "-\(whole).\(frac)" : "\(whole).\(frac)"
+        String(format: "%.1f", value)
     }
 
     // MARK: - Schedules (Per-Schedule Persistence + Sleep Catch-Up)
@@ -1515,7 +1236,6 @@ public struct BatteryController: Sendable {
         return "\(remainingSec) sec"
     }
 
-    @inline(__always)
     private func normalStatusNote(
         mode: OperatingMode,
         upper: Int,
@@ -1525,41 +1245,15 @@ public struct BatteryController: Sendable {
     ) -> String {
         switch mode {
         case .onBattery:
-            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 72) { buf in
-                var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
-                b.append("Running on battery (")
-                b.appendInt(uiSoc)
-                b.append("%); charge limit ")
-                b.appendInt(upper)
-                b.append("%.")
-                return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
-            }
+            return "Running on battery (\(uiSoc)%); charge limit \(upper)%."
         case .charging:
             if backend.isIntelBCLM {
-                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 80) { buf in
-                    var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
-                    b.append("Charging toward ")
-                    b.appendInt(upper)
-                    b.append("% limit (BCLM ")
-                    b.appendInt(Int(bclm))
-                    b.append("%, currently ")
-                    b.appendInt(uiSoc)
-                    b.append("%).")
-                    return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
-                }
+                return "Charging toward \(upper)% limit (BCLM \(bclm)%, currently \(uiSoc)%)."
             }
             return "Charging toward \(upper)% limit (\(backend.shortBadgeLabel), currently \(uiSoc)%)."
         case .holdingOnAC:
             if backend.isIntelBCLM {
-                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 72) { buf in
-                    var b = Self.FastASCIIBuilder(ptr: buf.baseAddress!)
-                    b.append("Running on wall power at ")
-                    b.appendInt(upper)
-                    b.append("% limit (BCLM ")
-                    b.appendInt(Int(bclm))
-                    b.append("%).")
-                    return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!, count: b.len), as: UTF8.self)
-                }
+                return "Running on wall power at \(upper)% limit (BCLM \(bclm)%)."
             }
             return "Running on wall power at \(upper)% limit (\(backend.shortBadgeLabel))."
         default:

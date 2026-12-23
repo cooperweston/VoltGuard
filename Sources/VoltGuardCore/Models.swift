@@ -719,9 +719,6 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
     public var lastCalibrationOutcome: CalibrationOutcome
     public var lastCalibrationEndedAt: Date?
     public var lastFiredScheduleOccurrences: [String: String]
-    public var estimatedCyclesSaved: Double
-    public var protectedHoursOnAC: Double
-    public var savingsTrackingSince: Date?
     public var chargeControlBackend: ChargeControlBackend
     public var adapterCutoffKey: AdapterCutoffKey?
     public var chargingInhibited: Bool
@@ -748,9 +745,6 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         lastCalibrationOutcome: CalibrationOutcome = .none,
         lastCalibrationEndedAt: Date? = nil,
         lastFiredScheduleOccurrences: [String: String] = [:],
-        estimatedCyclesSaved: Double = 0,
-        protectedHoursOnAC: Double = 0,
-        savingsTrackingSince: Date? = nil,
         chargeControlBackend: ChargeControlBackend = .intelBCLM,
         adapterCutoffKey: AdapterCutoffKey? = nil,
         chargingInhibited: Bool = false,
@@ -776,9 +770,6 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.lastCalibrationOutcome = lastCalibrationOutcome
         self.lastCalibrationEndedAt = lastCalibrationEndedAt
         self.lastFiredScheduleOccurrences = lastFiredScheduleOccurrences
-        self.estimatedCyclesSaved = estimatedCyclesSaved
-        self.protectedHoursOnAC = protectedHoursOnAC
-        self.savingsTrackingSince = savingsTrackingSince
         self.chargeControlBackend = chargeControlBackend
         self.adapterCutoffKey = adapterCutoffKey
         self.chargingInhibited = chargingInhibited
@@ -790,7 +781,6 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         case telemetry, config, mode, targetBclm, lastAppliedBclm, lastHardwareError, lastPersistenceError, lastHardwareVerifiedAt
         case sailingHolding, heatPaused, ch0jCapability, ch0jActive, statusNote
         case lastCalibrationOutcome, lastCalibrationEndedAt, lastFiredScheduleOccurrences
-        case estimatedCyclesSaved, protectedHoursOnAC, savingsTrackingSince
         case chargeControlBackend, adapterCutoffKey, chargingInhibited, supportedNativeLimits
     }
 
@@ -816,9 +806,6 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.lastCalibrationOutcome = try c.decodeIfPresent(CalibrationOutcome.self, forKey: .lastCalibrationOutcome) ?? .none
         self.lastCalibrationEndedAt = try c.decodeIfPresent(Date.self, forKey: .lastCalibrationEndedAt)
         self.lastFiredScheduleOccurrences = try c.decodeIfPresent([String: String].self, forKey: .lastFiredScheduleOccurrences) ?? [:]
-        self.estimatedCyclesSaved = try c.decodeIfPresent(Double.self, forKey: .estimatedCyclesSaved) ?? 0
-        self.protectedHoursOnAC = try c.decodeIfPresent(Double.self, forKey: .protectedHoursOnAC) ?? 0
-        self.savingsTrackingSince = try c.decodeIfPresent(Date.self, forKey: .savingsTrackingSince)
         self.chargeControlBackend = try c.decodeIfPresent(ChargeControlBackend.self, forKey: .chargeControlBackend) ?? .intelBCLM
         self.adapterCutoffKey = try c.decodeIfPresent(AdapterCutoffKey.self, forKey: .adapterCutoffKey)
         self.chargingInhibited = try c.decodeIfPresent(Bool.self, forKey: .chargingInhibited) ?? false

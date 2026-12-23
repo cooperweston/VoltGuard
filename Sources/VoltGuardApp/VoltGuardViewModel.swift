@@ -318,9 +318,6 @@ final class TelemetryDisplayModel: ObservableObject {
         var limitEnabled: Bool = true
         var topUpActive: Bool = false
         var isReadOnlyFallback: Bool = false
-        var estimatedCyclesSaved: Double = 0
-        var protectedHoursOnAC: Double = 0
-        var savingsTrackingSince: Date? = nil
     }
 
     @Published var snapshot = Snapshot()
@@ -355,9 +352,6 @@ final class TelemetryDisplayModel: ObservableObject {
             next.limitEnabled = status.config.enabled
             next.topUpActive = status.config.topUpActive
             next.isReadOnlyFallback = false
-            next.estimatedCyclesSaved = status.estimatedCyclesSaved
-            next.protectedHoursOnAC = status.protectedHoursOnAC
-            next.savingsTrackingSince = status.savingsTrackingSince
             lastUpdatedAt = ts
         } else if let fallback = localFallback {
             var t = fallback

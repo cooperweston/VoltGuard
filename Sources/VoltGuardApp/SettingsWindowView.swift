@@ -330,34 +330,9 @@ struct AdvancedSettingsView: View {
     let viewModel: VoltGuardViewModel
 
     @State private var showResetConfirmation = false
-    @State private var showCycleSavings = false
 
     private var s: TelemetryDisplayModel.Snapshot { telemetryModel.snapshot }
     private var t: BatteryTelemetry { s.telemetry }
-
-    private var formattedCyclesSaved: String {
-        let val = max(0.0, s.estimatedCyclesSaved)
-        if val < 10.0 {
-            return String(format: "%.2f cycles", val)
-        }
-        return String(format: "%.1f cycles", val)
-    }
-
-    private var formattedProtectedHours: String {
-        let totalSeconds = max(0, Int((s.protectedHoursOnAC * 3600.0).rounded()))
-        if totalSeconds < 60 {
-            return "< 1m"
-        }
-        let days = totalSeconds / 86_400
-        let hours = (totalSeconds % 86_400) / 3600
-        let mins = (totalSeconds % 3600) / 60
-        if days > 0 {
-            return "\(days)d \(hours)h"
-        } else if hours > 0 {
-            return "\(hours)h \(mins)m"
-        }
-        return "\(mins)m"
-    }
 
     var body: some View {
         let cfg = configModel.config
@@ -498,29 +473,6 @@ struct AdvancedSettingsView: View {
                 }
                 LabeledContent("Project") {
                     Link("github.com/cooperweston/VoltGuard", destination: URL(string: "https://github.com/cooperweston/VoltGuard")!)
-                }
-                DisclosureGroup("Lifetime Stats", isExpanded: $showCycleSavings) {
-                    LabeledContent("Power cycles saved") {
-                        Text(formattedCyclesSaved)
-                            .font(.body.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(VoltGuardColors.green)
-                    }
-                    LabeledContent("Protected time on AC") {
-                        Text(formattedProtectedHours)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    if let since = s.savingsTrackingSince {
-                        LabeledContent("Since") {
-                            Text(since.formatted(date: .abbreviated, time: .omitted))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text("Estimated equivalent full charge cycles spared since install by capping charge below 100% and holding on wall power.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
                 }
             } header: {
                 Text("About VoltGuard")

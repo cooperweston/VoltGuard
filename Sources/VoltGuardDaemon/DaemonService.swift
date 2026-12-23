@@ -78,8 +78,6 @@ final class DaemonService: @unchecked Sendable {
     private var pendingPersistRuntimeState: ControllerRuntimeState?
     private var persistScheduled = false
     private var persistRetryAttempt = 0
-    private var lastPersistedCyclesSaved: Double = 0
-    private var lastPersistedProtectedHours: Double = 0
 
     private var sleepAssertionID: IOPMAssertionID = 0
     private var hasSleepAssertion = false
@@ -97,20 +95,7 @@ final class DaemonService: @unchecked Sendable {
         self.smc = try smc ?? SMCClient()
         self.powerUI = powerUI ?? PowerUIClient()
         self.config = ConfigStore.loadOrCreateDefault()
-        var loadedState = ConfigStore.loadRuntimeState()
-        loadedState.resetSavingsBaseline()
-        if loadedState.savingsTrackingSince == nil {
-            // Seed tracking start from config.json creation date if already installed, else now
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: VoltGuardPaths.configPath),
-               let created = attrs[.creationDate] as? Date {
-                loadedState.savingsTrackingSince = created
-            } else {
-                loadedState.savingsTrackingSince = Date()
-            }
-        }
-        self.runtimeState = loadedState
-        self.lastPersistedCyclesSaved = loadedState.estimatedCyclesSaved
-        self.lastPersistedProtectedHours = loadedState.protectedHoursOnAC
+        self.runtimeState = ConfigStore.loadRuntimeState()
     }
 
     func start() throws {
@@ -1054,6 +1039,8 @@ final class DaemonService: @unchecked Sendable {
         let evalNow = Date()
         let prevOccurrences = runtimeState.lastFiredScheduleOccurrences
         let prevOutcome = runtimeState.lastCalibrationOutcome
+        let prevSailingHolding = runtimeState.sailingHolding
+        let prevHeatPaused = runtimeState.heatPaused
         var decision = controller.evaluate(
             telemetry: telemetry,
             config: config,
@@ -1062,8 +1049,7 @@ final class DaemonService: @unchecked Sendable {
             backend: chargeControlBackend,
             isSleeping: isSleeping,
             now: evalNow,
-            calendar: .current,
-            applySavings: false
+            calendar: .current
         )
 
         if decision.updatedConfig != config {
@@ -1135,8 +1121,7 @@ final class DaemonService: @unchecked Sendable {
                 backend: chargeControlBackend,
                 isSleeping: isSleeping,
                 now: evalNow,
-                calendar: .current,
-                applySavings: false
+                calendar: .current
             )
             if decision.updatedConfig != config {
                 config = decision.updatedConfig.clamped()
@@ -1311,8 +1296,7 @@ final class DaemonService: @unchecked Sendable {
                 backend: chargeControlBackend,
                 isSleeping: isSleeping,
                 now: evalNow,
-                calendar: .current,
-                applySavings: false
+                calendar: .current
             )
             if decision.updatedConfig != config {
                 config = decision.updatedConfig.clamped()
@@ -1422,22 +1406,11 @@ final class DaemonService: @unchecked Sendable {
             }
         }
 
-        // Gate savings accumulation on verified hardware enforcement so failed BCLM writes never credit protection.
-        BatteryController.updateSavingsStats(
-            telemetry: telemetry,
-            decision: &decision,
-            hardwareEnforced: bclmEnforced,
-            now: evalNow
-        )
         runtimeState = decision.updatedState
-        let savingsDeltaCycles = runtimeState.estimatedCyclesSaved - lastPersistedCyclesSaved
-        let savingsDeltaHours = runtimeState.protectedHoursOnAC - lastPersistedProtectedHours
         if runtimeState.lastFiredScheduleOccurrences != prevOccurrences
             || runtimeState.lastCalibrationOutcome != prevOutcome
-            || savingsDeltaCycles >= 0.01
-            || savingsDeltaHours >= 0.25 {
-            lastPersistedCyclesSaved = runtimeState.estimatedCyclesSaved
-            lastPersistedProtectedHours = runtimeState.protectedHoursOnAC
+            || runtimeState.sailingHolding != prevSailingHolding
+            || runtimeState.heatPaused != prevHeatPaused {
             scheduleSaveRuntimeStateLocked()
         }
 
@@ -1745,9 +1718,6 @@ final class DaemonService: @unchecked Sendable {
             lastCalibrationOutcome: runtimeState.lastCalibrationOutcome,
             lastCalibrationEndedAt: runtimeState.lastCalibrationEndedAt,
             lastFiredScheduleOccurrences: runtimeState.lastFiredScheduleOccurrences,
-            estimatedCyclesSaved: runtimeState.estimatedCyclesSaved,
-            protectedHoursOnAC: runtimeState.protectedHoursOnAC,
-            savingsTrackingSince: runtimeState.savingsTrackingSince,
             chargeControlBackend: chargeControlBackend,
             adapterCutoffKey: adapterCutoffKey,
             chargingInhibited: lastKnownChargingInhibited ?? false,

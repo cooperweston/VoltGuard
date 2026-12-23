@@ -1480,108 +1480,6 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertEqual(invalidDecision.mode, .sailing)
     }
 
-    func testPowerCyclesSavedAccumulationAndFastJSONRoundTrip() throws {
-        let t0 = Date(timeIntervalSince1970: 1_797_832_000)
-        let cfg = VoltGuardConfig(
-            enabled: true,
-            chargeLimitUI: 80,
-            hardwareOffset: 3,
-            sailingModeEnabled: true,
-            sailingDifference: 5
-        )
-
-        // Initial sample at 80% on wall power establishes baseline
-        var tel = BatteryTelemetry(
-            uiSoc: 80,
-            rawSoc: 77,
-            currentCapacityMah: 6000,
-            maxCapacityMah: 7500,
-            designCapacityMah: 8790,
-            temperatureC: 32.0,
-            externalConnected: true,
-            isCharging: false
-        )
-        let d0 = controller.evaluate(
-            telemetry: tel,
-            config: cfg,
-            state: ControllerRuntimeState(),
-            ch0jCapability: .restrictedByOS,
-            now: t0
-        )
-        XCTAssertEqual(d0.updatedState.savingsTrackingSince, t0)
-        XCTAssertEqual(d0.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
-
-        // Hold 10 hours on wall power at 80% in sailing hold -> accumulates ~0.20 cycles saved (0.018 + 0.002)/hr
-        let t1 = t0.addingTimeInterval(10 * 3600)
-        let d1 = controller.evaluate(
-            telemetry: tel,
-            config: cfg,
-            state: d0.updatedState,
-            ch0jCapability: .restrictedByOS,
-            now: t1
-        )
-        XCTAssertEqual(d1.updatedState.protectedHoursOnAC, 10.0, accuracy: 0.001)
-        XCTAssertEqual(d1.updatedState.estimatedCyclesSaved, 0.20, accuracy: 0.005)
-
-        // Partial charge +879 mAh (0.10 equivalent cycle) under 80% limit -> adds 0.10 * 0.55 = 0.055 cycles saved
-        tel.uiSoc = 70
-        tel.currentCapacityMah = 5121
-        tel.isCharging = true
-        let t2 = t1.addingTimeInterval(60)
-        let d2 = controller.evaluate(
-            telemetry: tel,
-            config: cfg,
-            state: d1.updatedState,
-            ch0jCapability: .restrictedByOS,
-            now: t2
-        )
-        let beforeCharge = d2.updatedState.estimatedCyclesSaved
-        tel.uiSoc = 80
-        tel.currentCapacityMah = 6000
-        let t3 = t2.addingTimeInterval(1800) // 0.5 hr charging on AC
-        let d3 = controller.evaluate(
-            telemetry: tel,
-            config: cfg,
-            state: d2.updatedState,
-            ch0jCapability: .restrictedByOS,
-            now: t3
-        )
-        XCTAssertGreaterThan(d3.updatedState.estimatedCyclesSaved - beforeCharge, 0.055)
-
-        // Disabled VoltGuard must not accumulate additional savings
-        let disabledCfg = VoltGuardConfig(enabled: false, chargeLimitUI: 80)
-        let dDisabled = controller.evaluate(
-            telemetry: tel,
-            config: disabledCfg,
-            state: d3.updatedState,
-            ch0jCapability: .restrictedByOS,
-            now: t3.addingTimeInterval(3600)
-        )
-        XCTAssertEqual(dDisabled.updatedState.estimatedCyclesSaved, d3.updatedState.estimatedCyclesSaved, accuracy: 0.0001)
-        XCTAssertEqual(dDisabled.updatedState.protectedHoursOnAC, d3.updatedState.protectedHoursOnAC, accuracy: 0.0001)
-
-        // FastJSON <-> Foundation round-trip for new DaemonStatus fields
-        let status = DaemonStatus(
-            telemetry: tel,
-            config: cfg,
-            estimatedCyclesSaved: 12.345,
-            protectedHoursOnAC: 456.5,
-            savingsTrackingSince: t0
-        )
-        let resp = IPCResponse(ok: true, status: status)
-        let fastEncoded = VoltGuardCodec.encodeResponse(resp)
-        let fDec = JSONDecoder(); fDec.dateDecodingStrategy = .iso8601
-        let decodedFoundation = try fDec.decode(IPCResponse.self, from: fastEncoded)
-        XCTAssertEqual(decodedFoundation.status?.estimatedCyclesSaved ?? -1, 12.345, accuracy: 0.0001)
-        XCTAssertEqual(decodedFoundation.status?.protectedHoursOnAC ?? -1, 456.5, accuracy: 0.0001)
-        XCTAssertEqual(decodedFoundation.status?.savingsTrackingSince, t0)
-
-        let decodedFast = try VoltGuardCodec.decodeResponse(from: fastEncoded)
-        XCTAssertEqual(decodedFast.status?.estimatedCyclesSaved ?? -1, 12.345, accuracy: 0.0001)
-        XCTAssertEqual(decodedFast.status?.protectedHoursOnAC ?? -1, 456.5, accuracy: 0.0001)
-        XCTAssertEqual(decodedFast.status?.savingsTrackingSince, t0)
-    }
-
     func testScheduleCatchUpHandlesDSTSpringForwardAndFallBack() throws {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
@@ -1654,47 +1552,6 @@ final class BatteryControllerTests: XCTestCase {
             ch0jCapability: .restrictedByOS, now: second0115EST, calendar: cal
         )
         XCTAssertEqual(g1.updatedConfig.chargeLimitUI, 60, "Same-local-minute DST wake must still catch up missed 01:30 EDT schedule")
-    }
-
-    func testSavingsDoesNotCreditPriorUnprotectedBatteryDisabledOrRestartIntervals() throws {
-        let t0 = Date(timeIntervalSince1970: 1_797_832_000)
-        let cfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, hardwareOffset: 3)
-
-        // 1. Overnight on battery (10h), then plug into AC -> must credit 0 hours/cycles for the battery interval
-        let onBattery = BatteryTelemetry(
-            uiSoc: 70, rawSoc: 67, currentCapacityMah: 5250, maxCapacityMah: 7500,
-            designCapacityMah: 8790, temperatureC: 30.0, externalConnected: false, isCharging: false
-        )
-        let onAC = BatteryTelemetry(
-            uiSoc: 70, rawSoc: 67, currentCapacityMah: 5250, maxCapacityMah: 7500,
-            designCapacityMah: 8790, temperatureC: 30.0, externalConnected: true, isCharging: false
-        )
-        let b0 = controller.evaluate(telemetry: onBattery, config: cfg, state: ControllerRuntimeState(), ch0jCapability: .restrictedByOS, now: t0)
-        let b1 = controller.evaluate(telemetry: onAC, config: cfg, state: b0.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(10 * 3600))
-        XCTAssertEqual(b1.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
-        XCTAssertEqual(b1.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
-
-        // 2. Disabled for 5h on AC, then re-enabled -> must credit 0
-        let disabledCfg = VoltGuardConfig(enabled: false, chargeLimitUI: 80, hardwareOffset: 3)
-        let e0 = controller.evaluate(telemetry: onAC, config: disabledCfg, state: ControllerRuntimeState(), ch0jCapability: .restrictedByOS, now: t0)
-        let e1 = controller.evaluate(telemetry: onAC, config: cfg, state: e0.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(5 * 3600))
-        XCTAssertEqual(e1.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
-        XCTAssertEqual(e1.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
-
-        // 3. Invalid telemetry resets baseline so downtime/glitch interval is not credited
-        let inv = BatteryTelemetry(isSampleValid: false, hasSocReading: false, uiSoc: 0, externalConnected: false)
-        let p0 = controller.evaluate(telemetry: onAC, config: cfg, state: ControllerRuntimeState(), ch0jCapability: .restrictedByOS, now: t0)
-        let pInv = controller.evaluate(telemetry: inv, config: cfg, state: p0.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(60))
-        XCTAssertNil(pInv.updatedState.lastSavingsSampleAt)
-        let pAfter = controller.evaluate(telemetry: onAC, config: cfg, state: pInv.updatedState, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(4 * 3600))
-        XCTAssertEqual(pAfter.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
-
-        // 4. Persisted/decoded ControllerRuntimeState (daemon restart) drops transient sampling baseline
-        let encoded = try JSONEncoder().encode(p0.updatedState)
-        let restored = try JSONDecoder().decode(ControllerRuntimeState.self, from: encoded)
-        XCTAssertNil(restored.lastSavingsSampleAt)
-        let afterRestart = controller.evaluate(telemetry: onAC, config: cfg, state: restored, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(6 * 3600))
-        XCTAssertEqual(afterRestart.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
     }
 
     func testUpdateCheckerVersionComparison() {
@@ -1798,45 +1655,6 @@ final class BatteryControllerTests: XCTestCase {
         XCTAssertFalse(dResumed.updatedState.heatPaused)
         XCTAssertEqual(dResumed.targetBclm, 77)
         XCTAssertEqual(dResumed.mode, .charging)
-    }
-
-    func testSavingsDoesNotCreditFailedHardwareEnforcement() {
-        let t0 = Date(timeIntervalSince1970: 1_797_832_000)
-        let cfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, hardwareOffset: 3)
-        let tel = BatteryTelemetry(
-            uiSoc: 80,
-            rawSoc: 77,
-            currentCapacityMah: 6000,
-            maxCapacityMah: 7500,
-            designCapacityMah: 8790,
-            temperatureC: 32.0,
-            externalConnected: true,
-            isCharging: false
-        )
-
-        var d0 = controller.evaluate(
-            telemetry: tel,
-            config: cfg,
-            state: ControllerRuntimeState(),
-            ch0jCapability: .restrictedByOS,
-            now: t0,
-            applySavings: false
-        )
-        BatteryController.updateSavingsStats(telemetry: tel, decision: &d0, hardwareEnforced: true, now: t0)
-
-        // 5 hours later, hardware write/readback failed -> must credit 0
-        let t1 = t0.addingTimeInterval(5 * 3600)
-        var d1 = controller.evaluate(
-            telemetry: tel,
-            config: cfg,
-            state: d0.updatedState,
-            ch0jCapability: .restrictedByOS,
-            now: t1,
-            applySavings: false
-        )
-        BatteryController.updateSavingsStats(telemetry: tel, decision: &d1, hardwareEnforced: false, now: t1)
-        XCTAssertEqual(d1.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
-        XCTAssertEqual(d1.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
     }
 
     func testSMCKeyDataLayoutOffsetsAndShortResponseValidation() {

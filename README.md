@@ -15,22 +15,41 @@
 
 ### Requirements
 - Intel Mac (`x86_64`) running **macOS 14.0 (Sonoma)** or newer
-- Xcode Command Line Tools (`xcode-select --install`)
+- **Only when building from source:** Xcode Command Line Tools (`xcode-select --install`)
 
-### One-Line Install
+### One-Line Install (Recommended)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-install.sh | bash
 ```
 
-The installer clones VoltGuard into a temporary directory, compiles release binaries (`swift build -c release`), and installs:
+The installer checks GitHub Releases for the latest prebuilt `x86_64` archive (`VoltGuard-<version>-x86_64.tar.gz`), verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs without compiling (falling back to cloning and building with Swift if no prebuilt release is published yet).
+
+Optional flags:
+
+```bash
+# Install a specific release tag
+curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-install.sh | bash -s -- --version v1.2.0
+
+# Always clone and compile from source instead of downloading prebuilt binaries
+curl -fsSL https://raw.githubusercontent.com/cooperweston/VoltGuard/main/scripts/remote-install.sh | bash -s -- --from-source
+```
+
+What gets installed:
 1. `/usr/local/bin/voltguardd` — privileged background daemon (`root:wheel`, `0755`)
 2. `/usr/local/bin/voltguard` — command-line interface (`root:wheel`, `0755`)
 3. `/Applications/VoltGuard.app` — signed native menu bar application (`LSUIElement = true`)
 4. `/Library/LaunchDaemons/com.voltguard.daemon.plist` — starts at boot (pre-login) and enforces your configured charge limit immediately (default: **80% UI / `BCLM = 77`**)
 5. `~/Library/LaunchAgents/com.voltguard.app.plist` — launches the menu bar app at login on fresh installs (existing Login Item / `SMAppService` preferences are preserved on reinstall)
 
-> **Custom code signing:** Set `VOLTGUARD_CODESIGN_IDENTITY="Developer ID Application: ..."` before running the installer to sign `/Applications/VoltGuard.app` with your own certificate instead of ad-hoc signing (`-`).
+> **GitHub Release `.pkg` & `.tar.gz` downloads:** Tagged releases also publish a native macOS installer (`VoltGuard-<version>-x86_64.pkg`), tarball (`VoltGuard-<version>-x86_64.tar.gz`), and `SHA256SUMS.txt`. Because CI-built releases are ad-hoc signed unless built with an Apple Developer ID certificate, macOS Gatekeeper flags browser-downloaded `.pkg` installers under default settings (use the one-line installer above for quarantine-free setup, or allow the `.pkg` in **System Settings → Privacy & Security**).
+
+> **Custom code signing:** Set `VOLTGUARD_CODESIGN_IDENTITY="Developer ID Application: ..."` (and `VOLTGUARD_INSTALLER_IDENTITY="Developer ID Installer: ..."` when packaging `.pkg` releases) to sign binaries and installers with your own certificate instead of ad-hoc signing (`-`).
+
+### Updating
+
+- **CLI:** Run `voltguard update` to install the latest verified GitHub Release in place (`voltguard update --check` checks without installing; `--from-source` and `--force` are also supported).
+- **Menu Bar App:** VoltGuard checks GitHub Releases every 6 hours when **Automatically check for updates** is enabled in **Settings → General → Software Updates**, showing a dismissible banner in the popover and a **Check Now** control with links to the release page. No telemetry or device identifiers are sent.
 
 ### Build & Install from Source
 
@@ -72,7 +91,7 @@ Local uninstaller equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
 - **Control Center–Style Popover (Left-Click):** Compact Liquid Glass (`NSGlassEffectView` on macOS 26+) / vibrancy popover with live Adapter / System / Battery power flow, Charge Limit slider & presets, Pause / Top Up / Discharge quick actions, progressive disclosure controls for Charge Window and Heat Protection, and contextual calibration/thermal banners.
 - **Inline SMC Diagnostics (`Option` + Left-Click):** Reveals live hardware telemetry (`BCLM` target vs. SMC readback, `CH0J` capability, thermistors, cell delta, daemon uptime/PID) directly inside the popover.
 - **Quick Context Menu (Right-Click / `Ctrl`-Click):** Instant charge-limit presets, Pause/Resume, Top Up, Battery Details, Schedules, Settings, and Quit.
-- **Dedicated Settings & Battery Details Window (`⌘,`):** Multi-pane native macOS settings window (`General`, `Charging`, `Schedules`, `Battery Details`, `Maintenance`, `Advanced`) with `SMAppService` Launch at Login and macOS User Notifications for calibration prompts, discharge completion, thermal protection, and Top Up completion.
+- **Dedicated Settings & Battery Details Window (`⌘,`):** Multi-pane native macOS settings window (`General`, `Charging`, `Schedules`, `Battery Details`, `Maintenance`, `Advanced`) with `SMAppService` Launch at Login, opt-in automatic GitHub Release update checks, and macOS User Notifications for calibration prompts, discharge completion, thermal protection, and Top Up completion.
 
 ### Battery & Power Management
 | Feature | Description |
@@ -121,11 +140,11 @@ Local uninstaller equivalent: `sudo ./scripts/uninstall.sh [--purge-config]`.
 ```
 
 ### Hardware Safety & Security Invariants
-- **Strict SMC ABI Layout:** `SMCKeyData_t` in [`SMCClient.swift`](Sources/VoltGuardCore/SMCClient.swift) is verified at runtime (`precondition`) and in unit tests to remain **exactly 80 bytes** on `x86_64` macOS.
-- **Readback Verification:** Every `BCLM` write and `CH0J` clear/reset is verified against hardware SMC readback before reporting success.
-- **Sleep, Wake & Shutdown Safety:** `PowerWatcher` (`IORegisterForSystemPower` + `IOPSNotificationCreateRunLoopSource`) initializes before `CH0J` is ever permitted; `CH0J` is always cleared before sleep, on daemon shutdown, on heat protection, and on low-battery calibration abort. `BCLM` is re-asserted immediately on wake, and runtime state is flushed synchronously prior to sleep.
-- **Invalid Telemetry Guard:** Transient missing/zero sensor readings never advance calibration, finish discharge, or clear active heat/pause/sailing charge inhibition.
-- **IPC Peer Authorization:** `/var/run/voltguard.sock` permits read-only status queries from local processes, while all mutating commands verify the connecting peer via `getpeereid` and restrict changes to `root`, the active `/dev/console` desktop user, or members of the macOS `admin` group (`gid 80`).
+- **Strict SMC ABI & Output Validation:** `SMCKeyData_t` in [`SMCClient.swift`](Sources/VoltGuardCore/SMCClient.swift) is verified at runtime (`precondition`) and in unit tests to remain **exactly 80 bytes** on `x86_64` macOS, and every `IOConnectCallStructMethod` call validates the returned output struct size.
+- **Readback Verification & `CH0J` Recovery:** Every `BCLM` write and `CH0J` clear/reset is verified against hardware SMC readback before reporting success. `voltguardd` tracks observed `CH0J` hardware state separately from write capability and automatically recovers leftover or ambiguous `CH0J` cutoffs on startup and during retries.
+- **Sleep, Wake & Shutdown Safety:** `PowerWatcher` (`IORegisterForSystemPower` + `IOPSNotificationCreateRunLoopSource`) initializes before `CH0J` is ever permitted; `CH0J` is always cleared and verified before sleep, before stopping `PowerWatcher` during daemon shutdown, on heat protection, and on low-battery calibration abort. `BCLM` is re-asserted immediately on wake, and config/runtime state is flushed synchronously prior to sleep with failed snapshots retained for retry.
+- **Invalid Telemetry & Thermal Guard:** Transient missing/zero sensor readings never advance calibration, finish discharge, or clear active heat/pause/sailing charge inhibition, and Heat Protection requires a fresh valid temperature reading before releasing.
+- **IPC & Shared-Memory Hardening:** `/var/run/voltguard.shm` enforces single-writer daemon ownership via `flock(LOCK_EX | LOCK_NB)`, `FastJSON` rejects malformed UTF-8 and unescaped control characters, and `/var/run/voltguard.sock` restricts mutating commands via `getpeereid` to `root`, the active `/dev/console` desktop user, or members of the macOS `admin` group (`gid 80`).
 
 ---
 
@@ -142,6 +161,7 @@ voltguard heat [on|off] [--max <C>] [--resume <C>]    # Configure Heat Protectio
 voltguard discharge <15-95 | off>                     # Set discharge target or stop discharging
 voltguard calibrate start [--hold <sec>]              # Start 6-step calibration (default hold: 1800s)
 voltguard calibrate stop                              # Stop active calibration and restore charge limit
+voltguard update [--check] [--from-source] [--force]  # Check for or install the latest GitHub Release
 voltguard probe                                       # Probe SMC hardware and CH0J capability
 voltguard reset                                       # Restore and verify Apple SMC defaults (BCLM=100, CH0J=0)
 voltguard version                                     # Print CLI version
@@ -186,9 +206,14 @@ swift test
 # Build release binaries with Swift 6 strict concurrency
 swift build -c release
 
+# Package x86_64 release artifacts (.tar.gz, .pkg, SHA256SUMS.txt) into dist/
+./scripts/package-release.sh
+
 # Regenerate Resources/VoltGuard.icns from vector source
 swift scripts/generate-icon.swift Resources/VoltGuard.icns
 ```
+
+Pushing a version tag (`vX.Y.Z`) that matches `VoltGuardPaths.version` in [`Models.swift`](Sources/VoltGuardCore/Models.swift) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) on `macos-15-intel` to test, build, verify, and publish the GitHub Release automatically.
 
 ## License
 

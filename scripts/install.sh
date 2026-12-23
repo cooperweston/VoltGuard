@@ -163,7 +163,13 @@ EOF
 
 CODESIGN_ID="${VOLTGUARD_CODESIGN_IDENTITY:--}"
 echo "==> Signing /Applications/VoltGuard.app (identity: ${CODESIGN_ID})..."
-codesign -s "${CODESIGN_ID}" --force --deep "${APP_BUNDLE}"
+if [[ "${CODESIGN_ID}" == "-" ]]; then
+    codesign -s - --force --deep "${APP_BUNDLE}"
+else
+    codesign -s "${CODESIGN_ID}" --force --deep --options runtime --timestamp "${APP_BUNDLE}"
+    codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp /usr/local/bin/voltguardd
+    codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp /usr/local/bin/voltguard
+fi
 chmod -R a+rX "${APP_BUNDLE}"
 
 echo "==> Preparing support and log directories..."
@@ -215,12 +221,16 @@ if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" && -d "${REAL_HOME}" ]]; then
 
     # Preserve Launch at Login opt-out or SMAppService migration on reinstalls:
     # only install/refresh the legacy LaunchAgent on fresh installs or if already present.
-    if [[ "${EXISTING_INSTALL}" == false || -f "${AGENT_PLIST}" ]]; then
+    if [[ "${EXISTING_INSTALL}" == false ]] || sudo -u "${REAL_USER}" test -f "${AGENT_PLIST}"; then
         echo "==> Installing LaunchAgent for user ${REAL_USER} (${AGENT_PLIST})..."
-        mkdir -p "${AGENTS_DIR}"
-        chown "${REAL_USER}:${REAL_GROUP}" "${AGENTS_DIR}"
-
-        cat > "${AGENT_PLIST}" <<'EOF'
+        # Perform all per-user LaunchAgents file operations as the target user (never write/chown in user home as root).
+        sudo -u "${REAL_USER}" /bin/bash -c '
+            set -euo pipefail
+            umask 022
+            mkdir -p "$1"
+            rm -f "$2"
+            cat > "$2"
+        ' _ "${AGENTS_DIR}" "${AGENT_PLIST}" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -240,8 +250,6 @@ if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" && -d "${REAL_HOME}" ]]; then
 </dict>
 </plist>
 EOF
-        chown "${REAL_USER}:${REAL_GROUP}" "${AGENT_PLIST}"
-        chmod 0644 "${AGENT_PLIST}"
 
         launchctl bootout "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null || true
         sleep 0.3

@@ -48,10 +48,10 @@ echo "==> VoltGuard Uninstaller"
 
 if [[ -n "${REAL_USER}" && -n "${REAL_HOME}" ]]; then
     AGENT_PLIST="${REAL_HOME}/Library/LaunchAgents/com.voltguard.app.plist"
-    if [[ -f "${AGENT_PLIST}" ]]; then
+    if sudo -u "${REAL_USER}" test -f "${AGENT_PLIST}"; then
         echo "==> Stopping and removing LaunchAgent (${AGENT_PLIST})..."
         launchctl bootout "gui/${REAL_UID}" "${AGENT_PLIST}" 2>/dev/null || true
-        rm -f "${AGENT_PLIST}"
+        sudo -u "${REAL_USER}" rm -f "${AGENT_PLIST}"
     fi
     if [[ -x "/Applications/VoltGuard.app/Contents/MacOS/VoltGuardApp" ]]; then
         echo "==> Unregistering Login Item (SMAppService) for ${REAL_USER}..."

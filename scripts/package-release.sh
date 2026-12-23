@@ -6,6 +6,7 @@ OUTPUT_DIR="dist"
 SKIP_BUILD=false
 BIN_DIR=""
 ALLOW_VERSION_MISMATCH=false
+NOTARIZE=false
 TARGET_ARCH="$(uname -m)"
 
 while [[ $# -gt 0 ]]; do
@@ -34,8 +35,12 @@ while [[ $# -gt 0 ]]; do
             ALLOW_VERSION_MISMATCH=true
             shift
             ;;
+        --notarize)
+            NOTARIZE=true
+            shift
+            ;;
         --help|-h)
-            echo "Usage: $0 [--version <ver>] [--arch <x86_64|arm64|universal>] [--output-dir <dir>] [--skip-build] [--bin-dir <dir>] [--allow-version-mismatch]"
+            echo "Usage: $0 [--version <ver>] [--arch <x86_64|arm64|universal>] [--output-dir <dir>] [--skip-build] [--bin-dir <dir>] [--allow-version-mismatch] [--notarize]"
             exit 0
             ;;
         *)
@@ -224,20 +229,45 @@ if [[ "${BUNDLE_VER}" != "${VERSION}" ]]; then
 fi
 
 CODESIGN_ID="${VOLTGUARD_CODESIGN_IDENTITY:--}"
-echo "==> Signing VoltGuard.app (identity: ${CODESIGN_ID})..."
+INSTALLER_ID="${VOLTGUARD_INSTALLER_IDENTITY:-}"
+
+if [[ "${NOTARIZE}" == true ]]; then
+    if [[ "${CODESIGN_ID}" == "-" || -z "${INSTALLER_ID}" ]]; then
+        echo "Error: --notarize requires VOLTGUARD_CODESIGN_IDENTITY (non-ad-hoc) and VOLTGUARD_INSTALLER_IDENTITY." >&2
+        exit 1
+    fi
+    if [[ -z "${APPLE_NOTARY_PROFILE:-}" ]]; then
+        if [[ -z "${APPLE_NOTARY_KEY_PATH:-}" || -z "${APPLE_NOTARY_KEY_ID:-}" || -z "${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
+            echo "Error: --notarize requires APPLE_NOTARY_PROFILE or APPLE_NOTARY_KEY_PATH + APPLE_NOTARY_KEY_ID + APPLE_NOTARY_ISSUER_ID." >&2
+            exit 1
+        fi
+    fi
+fi
+
+# Stage daemon and CLI binaries before signing so .build/release is never mutated in place.
+SIGNED_BIN_DIR="${WORK_DIR}/signed-bin"
+mkdir -p "${SIGNED_BIN_DIR}"
+install -m 0755 "${BIN_DIR}/voltguardd" "${SIGNED_BIN_DIR}/voltguardd"
+install -m 0755 "${BIN_DIR}/voltguard" "${SIGNED_BIN_DIR}/voltguard"
+
+echo "==> Signing VoltGuard.app, voltguardd, and voltguard (identity: ${CODESIGN_ID})..."
 if [[ "${CODESIGN_ID}" == "-" ]]; then
     codesign -s - --force --deep "${APP_BUNDLE}"
+    codesign -s - --force "${SIGNED_BIN_DIR}/voltguardd"
+    codesign -s - --force "${SIGNED_BIN_DIR}/voltguard"
 else
     codesign -s "${CODESIGN_ID}" --force --deep --options runtime --timestamp "${APP_BUNDLE}"
-    codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp "${BIN_DIR}/voltguardd"
-    codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp "${BIN_DIR}/voltguard"
+    codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp "${SIGNED_BIN_DIR}/voltguardd"
+    codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp "${SIGNED_BIN_DIR}/voltguard"
 fi
+codesign --verify --strict --deep "${APP_BUNDLE}"
+codesign --verify --strict "${SIGNED_BIN_DIR}/voltguardd" "${SIGNED_BIN_DIR}/voltguard"
 
 # 2. Build .tar.gz archive
 TAR_STAGE="${WORK_DIR}/tarball/VoltGuard-${VERSION}-${TARGET_ARCH}"
 mkdir -p "${TAR_STAGE}/bin"
-install -m 0755 "${BIN_DIR}/voltguardd" "${TAR_STAGE}/bin/voltguardd"
-install -m 0755 "${BIN_DIR}/voltguard" "${TAR_STAGE}/bin/voltguard"
+install -m 0755 "${SIGNED_BIN_DIR}/voltguardd" "${TAR_STAGE}/bin/voltguardd"
+install -m 0755 "${SIGNED_BIN_DIR}/voltguard" "${TAR_STAGE}/bin/voltguard"
 cp -R "${APP_BUNDLE}" "${TAR_STAGE}/VoltGuard.app"
 install -m 0755 "${REPO_ROOT}/scripts/uninstall.sh" "${TAR_STAGE}/uninstall.sh"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${TAR_STAGE}/LICENSE"
@@ -255,8 +285,8 @@ mkdir -p "${PKG_ROOT}/usr/local/bin" \
          "${PKG_ROOT}/Library/LaunchDaemons" \
          "${PKG_SCRIPTS}"
 
-install -m 0755 "${BIN_DIR}/voltguardd" "${PKG_ROOT}/usr/local/bin/voltguardd"
-install -m 0755 "${BIN_DIR}/voltguard" "${PKG_ROOT}/usr/local/bin/voltguard"
+install -m 0755 "${SIGNED_BIN_DIR}/voltguardd" "${PKG_ROOT}/usr/local/bin/voltguardd"
+install -m 0755 "${SIGNED_BIN_DIR}/voltguard" "${PKG_ROOT}/usr/local/bin/voltguard"
 cp -R "${APP_BUNDLE}" "${PKG_ROOT}/Applications/VoltGuard.app"
 
 cat > "${PKG_ROOT}/Library/LaunchDaemons/com.voltguard.daemon.plist" <<'EOF'
@@ -332,9 +362,6 @@ if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" !
     REAL_UID="$(id -u "${CONSOLE_USER}")"
     REAL_GROUP="$(id -gn "${CONSOLE_USER}")"
     REAL_HOME="$(dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    if [[ -z "${REAL_HOME}" ]]; then
-        REAL_HOME="$(eval echo "~${CONSOLE_USER}")"
-    fi
 
     if [[ -n "${REAL_HOME}" && -d "${REAL_HOME}" ]]; then
         AGENTS_DIR="${REAL_HOME}/Library/LaunchAgents"
@@ -438,11 +465,11 @@ cat > "${DISTRIBUTION_XML}" <<EOF
 </installer-gui-script>
 EOF
 
-if [[ -n "${VOLTGUARD_INSTALLER_IDENTITY:-}" ]]; then
+if [[ -n "${INSTALLER_ID}" ]]; then
     productbuild \
         --distribution "${DISTRIBUTION_XML}" \
         --package-path "${WORK_DIR}" \
-        --sign "${VOLTGUARD_INSTALLER_IDENTITY}" \
+        --sign "${INSTALLER_ID}" \
         --timestamp \
         "${OUTPUT_DIR}/${PKG_NAME}"
 else
@@ -450,6 +477,24 @@ else
         --distribution "${DISTRIBUTION_XML}" \
         --package-path "${WORK_DIR}" \
         "${OUTPUT_DIR}/${PKG_NAME}"
+fi
+
+if [[ "${NOTARIZE}" == true ]]; then
+    echo "==> Submitting ${PKG_NAME} for Apple notarization..."
+    if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+        xcrun notarytool submit "${OUTPUT_DIR}/${PKG_NAME}" \
+            --keychain-profile "${APPLE_NOTARY_PROFILE}" \
+            --wait
+    else
+        xcrun notarytool submit "${OUTPUT_DIR}/${PKG_NAME}" \
+            --key "${APPLE_NOTARY_KEY_PATH}" \
+            --key-id "${APPLE_NOTARY_KEY_ID}" \
+            --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+            --wait
+    fi
+    xcrun stapler staple "${OUTPUT_DIR}/${PKG_NAME}"
+    xcrun stapler validate "${OUTPUT_DIR}/${PKG_NAME}"
+    pkgutil --check-signature "${OUTPUT_DIR}/${PKG_NAME}"
 fi
 
 # 4. Generate SHA256SUMS.txt

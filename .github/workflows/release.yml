@@ -13,45 +13,63 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  prepare:
+  validate:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Validate release metadata (read-only)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/prepare-release.py "$BASE" check
+
+  tag-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
       tag: ${{ steps.release.outputs.tag }}
-      revision: ${{ steps.release.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
       - id: release
         env:
           BEFORE: ${{ github.event.before }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            mode=check
-            if [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
-              mode=branch
-              git config user.name 'github-actions[bot]'
-              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            fi
-            revision="$(python3 scripts/prepare-release.py "$BASE" "$mode" "$GITHUB_HEAD_REF")"
-            echo "revision=$revision" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
-            tag="$(python3 scripts/prepare-release.py "$BEFORE" main)"
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          fi
+          tag="$(python3 scripts/prepare-release.py "$BEFORE" main)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: prepare
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || needs.prepare.outputs.tag != ''
+    needs: [validate, tag-release]
+    if: >
+      always() && !failure() && !cancelled() &&
+      (
+        github.event_name == 'pull_request' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.tag-release.outputs.tag != '')
+      )
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
@@ -70,7 +88,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ needs.prepare.outputs.revision || needs.prepare.outputs.tag || github.sha }}
+          persist-credentials: false
+          ref: ${{ needs.tag-release.outputs.tag || github.event.pull_request.head.sha || github.sha }}
 
       - name: Resolve and validate release version
         id: version
@@ -129,15 +148,76 @@ jobs:
       - name: Build native release binaries
         run: swift build -c release --arch "$ARCH"
 
+      - name: Configure optional Developer ID signing & notarization
+        id: signing
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          APP_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12 }}
+          APP_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_PASSWORD }}
+          INSTALLER_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12 }}
+          INSTALLER_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12_PASSWORD }}
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_APP_IDENTITY }}
+          INSTALLER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_IDENTITY }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          SIGNING_STATUS="unsigned"
+          NOTARIZE="false"
+
+          if [[ -n "${APP_P12_B64}" && -n "${INSTALLER_P12_B64}" && -n "${CODESIGN_IDENTITY}" && -n "${INSTALLER_IDENTITY}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/voltguard-signing.keychain-db"
+            KEYCHAIN_PASS="$(head -c 32 /dev/urandom | base64)"
+            APP_P12_PATH="${RUNNER_TEMP}/dev-app.p12"
+            INST_P12_PATH="${RUNNER_TEMP}/dev-inst.p12"
+
+            printf '%s' "${APP_P12_B64}" | base64 --decode > "${APP_P12_PATH}"
+            printf '%s' "${INSTALLER_P12_B64}" | base64 --decode > "${INST_P12_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${APP_P12_PATH}" -k "${KEYCHAIN_PATH}" -P "${APP_P12_PASSWORD}" -T /usr/bin/codesign
+            security import "${INST_P12_PATH}" -k "${KEYCHAIN_PATH}" -P "${INSTALLER_P12_PASSWORD}" -T /usr/bin/productbuild
+            security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}" >/dev/null
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
+
+            printf 'KEYCHAIN_PATH=%s\n' "${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+            printf 'VOLTGUARD_CODESIGN_IDENTITY=%s\n' "${CODESIGN_IDENTITY}" >> "$GITHUB_ENV"
+            printf 'VOLTGUARD_INSTALLER_IDENTITY=%s\n' "${INSTALLER_IDENTITY}" >> "$GITHUB_ENV"
+            SIGNING_STATUS="signed"
+
+            if [[ -n "${NOTARY_KEY_P8_B64}" && -n "${NOTARY_KEY_ID}" && -n "${NOTARY_ISSUER_ID}" ]]; then
+              NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey_${NOTARY_KEY_ID}.p8"
+              printf '%s' "${NOTARY_KEY_P8_B64}" | base64 --decode > "${NOTARY_KEY_PATH}"
+              chmod 0600 "${NOTARY_KEY_PATH}"
+              printf 'APPLE_NOTARY_KEY_PATH=%s\n' "${NOTARY_KEY_PATH}" >> "$GITHUB_ENV"
+              printf 'APPLE_NOTARY_KEY_ID=%s\n' "${NOTARY_KEY_ID}" >> "$GITHUB_ENV"
+              printf 'APPLE_NOTARY_ISSUER_ID=%s\n' "${NOTARY_ISSUER_ID}" >> "$GITHUB_ENV"
+              NOTARIZE="true"
+              SIGNING_STATUS="signed-notarized"
+            fi
+          fi
+
+          printf 'status=%s\n' "${SIGNING_STATUS}" >> "$GITHUB_OUTPUT"
+          printf 'notarize=%s\n' "${NOTARIZE}" >> "$GITHUB_OUTPUT"
+          echo "Signing status: ${SIGNING_STATUS}"
+
       - name: Package release artifacts (.tar.gz + .pkg + SHA256SUMS)
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           ALLOW_MISMATCH: ${{ steps.version.outputs.allow_mismatch }}
+          SHOULD_NOTARIZE: ${{ steps.signing.outputs.notarize }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.status }}
         run: |
           chmod +x scripts/package-release.sh
           EXTRA_ARGS=()
           if [[ "${ALLOW_MISMATCH}" == "true" ]]; then
             EXTRA_ARGS+=(--allow-version-mismatch)
+          fi
+          if [[ "${SHOULD_NOTARIZE}" == "true" ]]; then
+            EXTRA_ARGS+=(--notarize)
           fi
           ./scripts/package-release.sh \
             --version "${RELEASE_VERSION}" \
@@ -145,6 +225,7 @@ jobs:
             --skip-build \
             --output-dir dist \
             "${EXTRA_ARGS[@]}"
+          printf '%s\n' "${SIGNING_STATUS:-unsigned}" > "dist/signing-status-${ARCH}.txt"
 
       - name: Verify release artifacts
         env:
@@ -154,6 +235,7 @@ jobs:
           cd dist
           shasum -a 256 -c SHA256SUMS.txt
           PKG_FILE="VoltGuard-${{ matrix.installer }}.pkg"
+          rm -rf /tmp/voltguard-pkg-check
           pkgutil --expand-full "${PKG_FILE}" /tmp/voltguard-pkg-check
           PAYLOAD="/tmp/voltguard-pkg-check/VoltGuard-component.pkg/Payload"
           lipo -archs "${PAYLOAD}/usr/local/bin/voltguardd" | grep -qx "$ARCH"
@@ -167,6 +249,15 @@ jobs:
           fi
           mv SHA256SUMS.txt "checksums-$ARCH.txt"
 
+      - name: Clean up ephemeral signing keychain and keys
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" && -f "${KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${KEYCHAIN_PATH}" 2>/dev/null || true
+          fi
+          rm -f "${RUNNER_TEMP}/dev-app.p12" "${RUNNER_TEMP}/dev-inst.p12" "${APPLE_NOTARY_KEY_PATH:-}"
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -175,7 +266,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, build]
+    needs: [tag-release, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -188,16 +279,27 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Verify checksums before publishing
+      - name: Verify checksums and determine signing notice
+        id: meta
         run: |
           cd dist
           cat checksums-arm64.txt checksums-x86_64.txt > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
+          ARM_SIG="$(cat signing-status-arm64.txt 2>/dev/null || echo unsigned)"
+          X86_SIG="$(cat signing-status-x86_64.txt 2>/dev/null || echo unsigned)"
+          if [[ "${ARM_SIG}" == "signed-notarized" && "${X86_SIG}" == "signed-notarized" ]]; then
+            SIG_NOTE="Installers are Developer ID signed and notarized by Apple."
+          elif [[ "${ARM_SIG}" == "signed" && "${X86_SIG}" == "signed" ]]; then
+            SIG_NOTE="Installers are Developer ID signed (not notarized)."
+          else
+            SIG_NOTE="Installers are unsigned."
+          fi
+          printf 'signing_note=%s\n' "${SIG_NOTE}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.prepare.outputs.tag || github.ref_name }}
+          tag_name: ${{ needs.tag-release.outputs.tag || github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
@@ -205,7 +307,7 @@ jobs:
             * **Apple M-series** — VoltGuard-Apple-Silicon.pkg (beta)
             * **Intel** — VoltGuard-Intel.pkg
 
-            Requires macOS 14 or later. Installers are unsigned.
+            Requires macOS 14 or later. ${{ steps.meta.outputs.signing_note }}
           files: |
             dist/*.tar.gz
             dist/VoltGuard-Intel.pkg

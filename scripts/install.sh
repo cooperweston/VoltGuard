@@ -45,9 +45,6 @@ if [[ -n "${REAL_USER}" && "${REAL_USER}" != "root" ]]; then
     REAL_UID="$(id -u "${REAL_USER}")"
     REAL_GROUP="$(id -gn "${REAL_USER}")"
     REAL_HOME="$(dscl . -read "/Users/${REAL_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    if [[ -z "${REAL_HOME}" ]]; then
-        REAL_HOME="$(eval echo "~${REAL_USER}")"
-    fi
 fi
 
 echo "==> VoltGuard Installer"
@@ -56,20 +53,10 @@ echo "    Arch      : $(uname -m)"
 echo "    User      : ${REAL_USER:-root (no desktop user detected)}"
 
 BIN_DIR="${REPO_ROOT}/.build/release"
-NEED_BUILD=false
 if [[ "${SKIP_BUILD}" == false ]]; then
-    if [[ ! -x "${BIN_DIR}/voltguardd" || ! -x "${BIN_DIR}/voltguard" || ! -x "${BIN_DIR}/VoltGuardApp" ]]; then
-        NEED_BUILD=true
-    else
-        # Run incremental release build so binaries are always up-to-date unless --skip-build is explicitly passed.
-        NEED_BUILD=true
-    fi
-fi
-
-if [[ "${NEED_BUILD}" == true ]]; then
     echo "==> Building VoltGuard release binaries..."
     if [[ -n "${REAL_USER}" && "${REAL_USER}" != "root" ]]; then
-        sudo -u "${REAL_USER}" bash -c "cd \"${REPO_ROOT}\" && swift build -c release"
+        sudo -u "${REAL_USER}" /bin/bash -c 'cd "$1" && swift build -c release' _ "${REPO_ROOT}"
     else
         (cd "${REPO_ROOT}" && swift build -c release)
     fi
@@ -163,14 +150,18 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 EOF
 
 CODESIGN_ID="${VOLTGUARD_CODESIGN_IDENTITY:--}"
-echo "==> Signing /Applications/VoltGuard.app (identity: ${CODESIGN_ID})..."
+echo "==> Signing /Applications/VoltGuard.app and CLI/daemon binaries (identity: ${CODESIGN_ID})..."
 if [[ "${CODESIGN_ID}" == "-" ]]; then
     codesign -s - --force --deep "${APP_BUNDLE}"
+    codesign -s - --force /usr/local/bin/voltguardd
+    codesign -s - --force /usr/local/bin/voltguard
 else
     codesign -s "${CODESIGN_ID}" --force --deep --options runtime --timestamp "${APP_BUNDLE}"
     codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp /usr/local/bin/voltguardd
     codesign -s "${CODESIGN_ID}" --force --options runtime --timestamp /usr/local/bin/voltguard
 fi
+codesign --verify --strict --deep "${APP_BUNDLE}"
+codesign --verify --strict /usr/local/bin/voltguardd /usr/local/bin/voltguard
 chmod -R a+rX "${APP_BUNDLE}"
 
 echo "==> Preparing support and log directories..."

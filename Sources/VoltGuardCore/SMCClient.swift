@@ -262,9 +262,9 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         input.bytes.0 = clamped
 
         lock.lock()
-        let (kr, output) = callSMCLocked(input)
+        let (kr, output, outSize) = callSMCLocked(input)
         lock.unlock()
-        try Self.validateResult(key: "BCLM", kr: kr, result: output.result)
+        try Self.validateResult(key: "BCLM", kr: kr, result: output.result, outSize: outSize)
     }
 
     public func probeCH0J() -> CH0JCapability {
@@ -273,21 +273,22 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         input.data8 = Self.kSMCGetKeyInfo
 
         lock.lock()
-        let (kr, output) = callSMCLocked(input)
-        if kr == kIOReturnSuccess && output.result == 0 {
+        let (kr, output, outSize) = callSMCLocked(input)
+        let validSize = (outSize == MemoryLayout<SMCKeyData_t>.size)
+        if kr == kIOReturnSuccess && validSize && output.result == 0 {
             keyInfoCache[FourCC.ch0j] = .found(output.keyInfo)
-        } else if output.result == Self.kSMCKeyNotFoundResult {
+        } else if validSize && output.result == Self.kSMCKeyNotFoundResult {
             keyInfoCache[FourCC.ch0j] = .notFound
         }
         lock.unlock()
 
-        if kr == kIOReturnNotPrivileged || kr == kIOReturnNotPermitted || output.result == Self.kSMCNotWritableResult {
+        if kr == kIOReturnNotPrivileged || kr == kIOReturnNotPermitted || (validSize && output.result == Self.kSMCNotWritableResult) {
             return .restrictedByOS
         }
-        if output.result == Self.kSMCKeyNotFoundResult {
+        if validSize && output.result == Self.kSMCKeyNotFoundResult {
             return .notPresent
         }
-        if kr == kIOReturnSuccess && output.result == 0 {
+        if kr == kIOReturnSuccess && validSize && output.result == 0 {
             return .supported
         }
         return .restrictedByOS
@@ -319,13 +320,21 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         input.keyInfo.dataType = info.dataType
         input.bytes.0 = enabled ? 1 : 0
 
-        let (kr, output) = callSMCLocked(input)
-        try Self.validateResult(key: "CH0J", kr: kr, result: output.result)
+        let (kr, output, outSize) = callSMCLocked(input)
+        try Self.validateResult(key: "CH0J", kr: kr, result: output.result, outSize: outSize)
+    }
+
+    public enum CH0JResetStatus: String, Sendable, Equatable {
+        case verifiedZero
+        case notPresent
+        case restrictedUnverified
+        case failed
     }
 
     public struct HardwareResetResult: Sendable, Equatable {
         public var bclmApplied: Bool
         public var ch0jCleared: Bool
+        public var ch0jStatus: CH0JResetStatus
         public var bclmError: String?
         public var ch0jError: String?
 
@@ -336,11 +345,13 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         public init(
             bclmApplied: Bool,
             ch0jCleared: Bool,
+            ch0jStatus: CH0JResetStatus? = nil,
             bclmError: String? = nil,
             ch0jError: String? = nil
         ) {
             self.bclmApplied = bclmApplied
             self.ch0jCleared = ch0jCleared
+            self.ch0jStatus = ch0jStatus ?? (ch0jCleared ? .verifiedZero : .failed)
             self.bclmError = bclmError
             self.ch0jError = ch0jError
         }
@@ -348,40 +359,71 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
 
     @discardableResult
     public func resetToAppleDefaults(ch0jCapability: CH0JCapability = .unknown) -> HardwareResetResult {
-        var ch0jCleared = true
+        var ch0jCleared = false
+        var ch0jStatus: CH0JResetStatus = .failed
         var ch0jError: String? = nil
-        if ch0jCapability == .supported || ch0jCapability == .unknown {
-            if let current = try? readCH0J(), current == 0 {
+
+        if ch0jCapability == .notPresent {
+            ch0jCleared = true
+            ch0jStatus = .notPresent
+        } else {
+            do {
+                let current = try readCH0J()
+                if current == 0 {
+                    ch0jCleared = true
+                    ch0jStatus = .verifiedZero
+                } else {
+                    // Hardware is actively holding CH0J != 0: MUST write 0 and verify readback.
+                    do {
+                        try writeCH0J(false)
+                        let readback = try readCH0J()
+                        if readback == 0 {
+                            ch0jCleared = true
+                            ch0jStatus = .verifiedZero
+                        } else {
+                            ch0jCleared = false
+                            ch0jStatus = .failed
+                            ch0jError = "CH0J readback after reset was \(readback) (expected 0)"
+                        }
+                    } catch {
+                        ch0jCleared = false
+                        ch0jStatus = .failed
+                        ch0jError = "CH0J is active (\(current)) and could not be cleared: \(error.localizedDescription)"
+                    }
+                }
+            } catch SMCError.keyNotFound {
                 ch0jCleared = true
-            } else {
+                ch0jStatus = .notPresent
+            } catch let readErr {
+                // Initial read failed (restricted or transient error): attempt bounded clear + readback.
                 do {
                     try writeCH0J(false)
                     let readback = try readCH0J()
                     if readback == 0 {
                         ch0jCleared = true
+                        ch0jStatus = .verifiedZero
                     } else {
                         ch0jCleared = false
+                        ch0jStatus = .failed
                         ch0jError = "CH0J readback after reset was \(readback) (expected 0)"
                     }
-                } catch let err as SMCError {
-                    switch err {
-                    case .keyNotFound:
-                        ch0jCleared = true
-                    case .notPrivileged:
-                        // If macOS restricts CH0J writes, verify readback is 0 or capability wasn't known writable.
-                        if (try? readCH0J()) == 0 || ch0jCapability != .supported {
-                            ch0jCleared = true
-                        } else {
-                            ch0jCleared = false
-                            ch0jError = err.localizedDescription
-                        }
-                    default:
+                } catch SMCError.keyNotFound {
+                    ch0jCleared = true
+                    ch0jStatus = .notPresent
+                } catch SMCError.notPrivileged {
+                    if ch0jCapability == .supported {
                         ch0jCleared = false
-                        ch0jError = err.localizedDescription
+                        ch0jStatus = .failed
+                        ch0jError = SMCError.notPrivileged.localizedDescription
+                    } else {
+                        // macOS blocks both reading and writing CH0J on this host; report unverified explicitly.
+                        ch0jCleared = true
+                        ch0jStatus = .restrictedUnverified
                     }
                 } catch {
                     ch0jCleared = false
-                    ch0jError = error.localizedDescription
+                    ch0jStatus = .failed
+                    ch0jError = "CH0J read failed (\(readErr.localizedDescription)); clear failed (\(error.localizedDescription))"
                 }
             }
         }
@@ -405,6 +447,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         return HardwareResetResult(
             bclmApplied: bclmApplied,
             ch0jCleared: ch0jCleared,
+            ch0jStatus: ch0jStatus,
             bclmError: bclmError,
             ch0jError: ch0jError
         )
@@ -537,9 +580,9 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
     // MARK: - Low-Level SMC Helpers (caller holds lock)
 
     @inline(__always)
-    private func callSMCLocked(_ input: SMCKeyData_t) -> (kern_return_t, SMCKeyData_t) {
+    private func callSMCLocked(_ input: SMCKeyData_t) -> (kern_return_t, SMCKeyData_t, Int) {
         guard connection != 0 else {
-            return (kIOReturnNotOpen, SMCKeyData_t())
+            return (kIOReturnNotOpen, SMCKeyData_t(), 0)
         }
 
         var inStruct = input
@@ -554,7 +597,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             &outStruct,
             &outSize
         )
-        return (kr, outStruct)
+        return (kr, outStruct, outSize)
     }
 
     private func getKeyInfoLocked(code: UInt32, keyName: String) throws -> SMCKeyData_keyInfo_t {
@@ -571,12 +614,12 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         input.key = code
         input.data8 = Self.kSMCGetKeyInfo
 
-        let (kr, output) = callSMCLocked(input)
-        if output.result == Self.kSMCKeyNotFoundResult {
+        let (kr, output, outSize) = callSMCLocked(input)
+        if outSize == MemoryLayout<SMCKeyData_t>.size && output.result == Self.kSMCKeyNotFoundResult {
             keyInfoCache[code] = .notFound
             throw SMCError.keyNotFound(keyName)
         }
-        try Self.validateResult(key: keyName, kr: kr, result: output.result)
+        try Self.validateResult(key: keyName, kr: kr, result: output.result, outSize: outSize)
         keyInfoCache[code] = .found(output.keyInfo)
         return output.keyInfo
     }
@@ -596,8 +639,8 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         input.keyInfo.dataSize = info.dataSize
         input.data8 = Self.kSMCReadKey
 
-        let (kr, output) = callSMCLocked(input)
-        try Self.validateResult(key: keyName, kr: kr, result: output.result)
+        let (kr, output, outSize) = callSMCLocked(input)
+        try Self.validateResult(key: keyName, kr: kr, result: output.result, outSize: outSize)
         return (dataType: info.dataType, size: size, bytes: output.bytes)
     }
 
@@ -734,14 +777,23 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         return Double(Float(bitPattern: bits))
     }
 
-    private static func validateResult(key: String, kr: kern_return_t, result: UInt8) throws {
-        if kr == kIOReturnNotPrivileged || kr == kIOReturnNotPermitted || result == Self.kSMCNotWritableResult {
+    internal static func validateResult(key: String, kr: kern_return_t, result: UInt8, outSize: Int? = nil) throws {
+        if kr == kIOReturnNotPrivileged || kr == kIOReturnNotPermitted {
+            throw SMCError.notPrivileged
+        }
+        guard kr == kIOReturnSuccess else {
+            throw SMCError.smcFailure(key: key, kr: kr, result: result)
+        }
+        if let outSize, outSize != MemoryLayout<SMCKeyData_t>.size {
+            throw SMCError.invalidDataSize(key: key, expected: MemoryLayout<SMCKeyData_t>.size, actual: outSize)
+        }
+        if result == Self.kSMCNotWritableResult {
             throw SMCError.notPrivileged
         }
         if result == Self.kSMCKeyNotFoundResult {
             throw SMCError.keyNotFound(key)
         }
-        guard kr == kIOReturnSuccess && result == 0 else {
+        guard result == 0 else {
             throw SMCError.smcFailure(key: key, kr: kr, result: result)
         }
     }

@@ -27,6 +27,7 @@ final class PowerWatcher: @unchecked Sendable {
     private var stopped = false
     private var operational = false
     private var startSemaphore: DispatchSemaphore?
+    private var stopSemaphore: DispatchSemaphore?
 
     var isOperational: Bool {
         lock.lock()
@@ -56,6 +57,7 @@ final class PowerWatcher: @unchecked Sendable {
         }
         let sem = DispatchSemaphore(value: 0)
         self.startSemaphore = sem
+        self.stopSemaphore = DispatchSemaphore(value: 0)
         let worker = Thread { [weak self] in
             self?.runLoopMain()
         }
@@ -84,14 +86,29 @@ final class PowerWatcher: @unchecked Sendable {
         lock.lock()
         stopped = true
         let rl = runLoop
+        let sem = stopSemaphore
+        let hasWorker = (thread != nil)
         lock.unlock()
 
         if let rl {
             CFRunLoopStop(rl)
         }
+        if hasWorker, let sem {
+            _ = sem.wait(timeout: .now() + .seconds(1))
+        }
+    }
+
+    private func signalStopComplete() {
+        lock.lock()
+        let sem = self.stopSemaphore
+        self.stopSemaphore = nil
+        self.thread = nil
+        lock.unlock()
+        sem?.signal()
     }
 
     private func runLoopMain() {
+        defer { signalStopComplete() }
         let refCon = Unmanaged.passUnretained(self).toOpaque()
         var localNotifyPort: IONotificationPortRef?
         var localNotifier: io_object_t = 0
@@ -193,6 +210,7 @@ final class PowerWatcher: @unchecked Sendable {
     fileprivate func handlePowerMessage(messageType: UInt32, messageArgument: UnsafeMutableRawPointer?) {
         lock.lock()
         let port = self.rootPort
+        let isStopped = self.stopped
         lock.unlock()
 
         switch messageType {
@@ -200,15 +218,19 @@ final class PowerWatcher: @unchecked Sendable {
             IOAllowPowerChange(port, Int(bitPattern: messageArgument))
 
         case IOMessage.systemWillSleep:
-            DaemonLogger.info("System will sleep: applying safety guards before sleep.")
-            onWillSleep()
+            if !isStopped {
+                DaemonLogger.info("System will sleep: applying safety guards before sleep.")
+                onWillSleep()
+            }
             IOAllowPowerChange(port, Int(bitPattern: messageArgument))
 
         case IOMessage.systemWillNotSleep:
+            guard !isStopped else { return }
             DaemonLogger.info("System cancelled sleep: restoring normal control state.")
             onWake()
 
         case IOMessage.systemHasPoweredOn:
+            guard !isStopped else { return }
             DaemonLogger.info("System woke from sleep: immediately re-asserting charge limit.")
             onWake()
 
@@ -218,6 +240,10 @@ final class PowerWatcher: @unchecked Sendable {
     }
 
     fileprivate func handlePowerSourceChanged() {
+        lock.lock()
+        let isStopped = self.stopped
+        lock.unlock()
+        guard !isStopped else { return }
         onPowerSourceChanged?()
     }
 }

@@ -227,6 +227,11 @@ final class ConfigDisplayModel: ObservableObject {
     @Published var isEditingLimitSlider: Bool = false
     @Published var pendingLimitCommit: Int? = nil
     @Published var lastFiredScheduleOccurrences: [String: String] = [:]
+    @Published var availableUpdate: ReleaseUpdateInfo? = nil
+    @Published var isCheckingForUpdates: Bool = false
+    @Published var lastUpdateCheckMessage: String? = nil
+    @Published var updateBannerDismissed: Bool = false
+    @Published var automaticallyCheckForUpdates: Bool = true
 
     var isConnected: Bool { connectionState.isConnected }
 
@@ -383,6 +388,7 @@ final class VoltGuardViewModel {
     private var isLiveScrolling: Bool = false
     private var hasDeferredUpdate: Bool = false
     private var scrollSafetyTask: Task<Void, Never>?
+    private var updateCheckTask: Task<Void, Never>?
 
     private let ipcConnection = VoltGuardIPCConnection()
     private let sharedMemory = SharedMemoryReader()
@@ -400,6 +406,8 @@ final class VoltGuardViewModel {
     static let showPercentageDefaultsKey = "showPercentageInMenuBar"
     static let showWattsDefaultsKey = "showWattsInMenuBar"
     static let powerMetricDefaultsKey = "menuBarPowerMetric"
+    static let autoCheckUpdatesDefaultsKey = "automaticallyCheckForUpdates"
+    static let dismissedUpdateTagDefaultsKey = "dismissedUpdateTag"
     private static let legacyLaunchAgentLabel = "com.voltguard.app"
 
     private static var legacyLaunchAgentURL: URL {
@@ -420,6 +428,11 @@ final class VoltGuardViewModel {
            let parsed = MenuBarPowerMetric(rawValue: rawMetric) {
             configModel.menuBarPowerMetric = parsed
         }
+        if defaults.object(forKey: Self.autoCheckUpdatesDefaultsKey) == nil {
+            configModel.automaticallyCheckForUpdates = true
+        } else {
+            configModel.automaticallyCheckForUpdates = defaults.bool(forKey: Self.autoCheckUpdatesDefaultsKey)
+        }
         refreshLaunchAtLoginStatus()
 
         // Seed immediate status from zero-syscall mmap snapshot if daemon is already live;
@@ -435,10 +448,14 @@ final class VoltGuardViewModel {
         installPowerSourceNotification()
         installDaemonPushNotification()
         startPolling()
+        if configModel.automaticallyCheckForUpdates {
+            startPeriodicUpdateChecks()
+        }
     }
 
     deinit {
         pollTask?.cancel()
+        updateCheckTask?.cancel()
         if let src = powerSourceRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
             powerSourceRunLoopSource = nil
@@ -468,6 +485,78 @@ final class VoltGuardViewModel {
     var showPercentageInMenuBar: Bool { configModel.showPercentageInMenuBar }
     var showWattsInMenuBar: Bool { configModel.showWattsInMenuBar }
     var menuBarPowerMetric: MenuBarPowerMetric { configModel.menuBarPowerMetric }
+
+    // MARK: - Software Updates
+
+    func setAutomaticallyCheckForUpdates(_ enabled: Bool) {
+        configModel.automaticallyCheckForUpdates = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoCheckUpdatesDefaultsKey)
+        if enabled {
+            startPeriodicUpdateChecks()
+        } else {
+            updateCheckTask?.cancel()
+            updateCheckTask = nil
+        }
+    }
+
+    private func startPeriodicUpdateChecks() {
+        updateCheckTask?.cancel()
+        updateCheckTask = Task { [weak self] in
+            // Wait briefly after launch so startup stays instant and quiet.
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            while !Task.isCancelled {
+                await self?.performUpdateCheck(manual: false)
+                try? await Task.sleep(nanoseconds: 6 * 3600 * 1_000_000_000)
+            }
+        }
+    }
+
+    func checkForUpdates(manual: Bool) {
+        Task { [weak self] in
+            await self?.performUpdateCheck(manual: manual)
+        }
+    }
+
+    private func performUpdateCheck(manual: Bool) async {
+        guard !configModel.isCheckingForUpdates else { return }
+        configModel.isCheckingForUpdates = true
+        if manual {
+            configModel.lastUpdateCheckMessage = nil
+        }
+        defer {
+            configModel.isCheckingForUpdates = false
+        }
+
+        do {
+            let info = try await UpdateChecker.fetchLatestRelease()
+            if info.isUpdateAvailable {
+                let dismissedTag = UserDefaults.standard.string(forKey: Self.dismissedUpdateTagDefaultsKey)
+                configModel.availableUpdate = info
+                configModel.updateBannerDismissed = (dismissedTag == info.tagName)
+                configModel.lastUpdateCheckMessage = "v\(info.latestVersion) available"
+            } else {
+                configModel.availableUpdate = nil
+                configModel.updateBannerDismissed = false
+                configModel.lastUpdateCheckMessage = "Up to date"
+            }
+        } catch {
+            if manual {
+                configModel.lastUpdateCheckMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func openUpdateDownload() {
+        guard let url = configModel.availableUpdate?.preferredDownloadURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func dismissUpdateBanner() {
+        configModel.updateBannerDismissed = true
+        if let tag = configModel.availableUpdate?.tagName {
+            UserDefaults.standard.set(tag, forKey: Self.dismissedUpdateTagDefaultsKey)
+        }
+    }
 
     // MARK: - Popover, Settings Window, Menu Bar & Scroll Lifecycle
 

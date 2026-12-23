@@ -630,18 +630,19 @@ public struct BatteryReader: Sendable {
             return maxV - minV
         }()
 
-        // Temperature (°C): distinguish valid fresh/live readings from unavailable sensors.
-        let resolvedTempC: Double? = {
+        // Temperature (°C): distinguish valid fresh/live readings from cached display fallbacks.
+        // Cached thermistors remain useful for UI display, but clearing heat protection requires a fresh sample.
+        let (resolvedTempC, temperatureIsFresh): (Double?, Bool) = {
             if freshSmcThermistors, let maxThermistor = smcThermistors.values.max(), maxThermistor > 0 {
-                return maxThermistor
+                return (maxThermistor, true)
             }
             if let live = iokitTempC, live > 0 {
-                return live
+                return (live, true)
             }
             if let cached = smcThermistors.values.max(), cached > 0 {
-                return cached
+                return (cached, false)
             }
-            return nil
+            return (nil, false)
         }()
         let hasTemperatureReading = (resolvedTempC != nil)
         let temperatureC = resolvedTempC ?? 0.0
@@ -673,6 +674,7 @@ public struct BatteryReader: Sendable {
             cellSourceIsSMC: cellSourceIsSMC,
             temperatureC: temperatureC,
             hasTemperatureReading: hasTemperatureReading,
+            temperatureIsFresh: temperatureIsFresh,
             thermistorTempsC: smcThermistors,
             externalConnected: raw.externalConnected,
             isCharging: raw.isCharging,

@@ -587,6 +587,10 @@ private struct FastJSONWriter {
             appendLiteral(",\"lastHardwareError\":")
             appendString(hwErr)
         }
+        if let persistErr = s.lastPersistenceError {
+            appendLiteral(",\"lastPersistenceError\":")
+            appendString(persistErr)
+        }
         if let verified = s.lastHardwareVerifiedAt {
             appendLiteral(",\"lastHardwareVerifiedAt\":")
             appendISO8601DateString(verified)
@@ -687,6 +691,8 @@ private struct FastJSONWriter {
         appendDouble(t.temperatureC)
         appendLiteral(",\"hasTemperatureReading\":")
         appendBool(t.hasTemperatureReading)
+        appendLiteral(",\"temperatureIsFresh\":")
+        appendBool(t.temperatureIsFresh)
         appendLiteral(",\"thermistorTempsC\":{")
         var firstT = true
         for (k, v) in t.thermistorTempsC {
@@ -943,18 +949,31 @@ private struct FastJSONReader {
         pos &+= 1
         let start = pos
         var hasEscape = false
+        var hasNonASCII = false
         while pos < count {
             let c = base[pos]
             if c == 0x22 {
                 let len = pos &- start
                 pos &+= 1
                 if !hasEscape {
-                    return String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: len), as: UTF8.self)
+                    let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: len)
+                    if !hasNonASCII {
+                        return String(decoding: slice, as: UTF8.self)
+                    }
+                    return String(bytes: slice, encoding: .utf8)
                 }
                 return decodeEscapedString(start: start, end: start &+ len)
             }
+            // RFC 8259 §7: unescaped control characters (U+0000..U+001F) are invalid in JSON strings.
+            if c < 0x20 {
+                return nil
+            }
+            if c >= 0x80 {
+                hasNonASCII = true
+            }
             if c == 0x5C {
                 hasEscape = true
+                guard pos &+ 1 < count else { return nil }
                 pos &+= 2
                 continue
             }
@@ -970,6 +989,9 @@ private struct FastJSONReader {
         var i = start
         while i < end {
             let c = base[i]
+            if c < 0x20 {
+                return nil
+            }
             if c == 0x5C {
                 i &+= 1
                 guard i < end else { return nil }
@@ -990,7 +1012,7 @@ private struct FastJSONReader {
                 i &+= 1
             }
         }
-        return String(decoding: out, as: UTF8.self)
+        return String(bytes: out, encoding: .utf8)
     }
 
     @inline(__always)
@@ -1483,6 +1505,7 @@ private struct FastJSONReader {
         var targetBclm = 77
         var lastAppliedBclm: Int? = nil
         var lastHardwareError: String? = nil
+        var lastPersistenceError: String? = nil
         var lastHardwareVerifiedAt: Date? = nil
         var sailingHolding = false
         var heatPaused = false
@@ -1545,6 +1568,9 @@ private struct FastJSONReader {
                 case 17 where sliceEquals(ks, kl, "lastHardwareError"):
                     let r = readOptionalString(); guard r.ok else { return nil }
                     lastHardwareError = r.value
+                case 20 where sliceEquals(ks, kl, "lastPersistenceError"):
+                    let r = readOptionalString(); guard r.ok else { return nil }
+                    lastPersistenceError = r.value
                 case 18 where sliceEquals(ks, kl, "protectedHoursOnAC"):
                     guard let v = readDouble() else { return nil }
                     protectedHoursOnAC = v
@@ -1602,6 +1628,7 @@ private struct FastJSONReader {
             targetBclm: targetBclm,
             lastAppliedBclm: lastAppliedBclm,
             lastHardwareError: lastHardwareError,
+            lastPersistenceError: lastPersistenceError,
             lastHardwareVerifiedAt: lastHardwareVerifiedAt,
             sailingHolding: sailingHolding,
             heatPaused: heatPaused,
@@ -1692,6 +1719,7 @@ private struct FastJSONReader {
         guard consume(0x7B) else { return nil }
         var t = BatteryTelemetry(timestamp: Self.epochZero)
         var sawHasTempReading = false
+        var sawTempIsFresh = false
         if consume(0x7D) { return t }
 
         while true {
@@ -1727,6 +1755,8 @@ private struct FastJSONReader {
                 guard let b = readBool() else { return nil }; t.smcCh0jFresh = b
             case 12 where sliceEquals(ks, kl, "fullyCharged"):
                 guard let b = readBool() else { return nil }; t.fullyCharged = b
+            case 18 where sliceEquals(ks, kl, "temperatureIsFresh"):
+                guard let b = readBool() else { return nil }; t.temperatureIsFresh = b; sawTempIsFresh = true
             case 21 where sliceEquals(ks, kl, "hasTemperatureReading"):
                 guard let b = readBool() else { return nil }; t.hasTemperatureReading = b; sawHasTempReading = true
             case 13 where sliceEquals(ks, kl, "isSampleValid"):
@@ -1775,6 +1805,9 @@ private struct FastJSONReader {
             guard consume(0x7D) else { return nil }
             if !sawHasTempReading {
                 t.hasTemperatureReading = (t.temperatureC > 0 || !t.thermistorTempsC.isEmpty)
+            }
+            if !sawTempIsFresh {
+                t.temperatureIsFresh = t.hasTemperatureReading
             }
             return t
         }

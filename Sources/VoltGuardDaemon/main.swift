@@ -43,7 +43,18 @@ private func runReset() -> Int32 {
             fputs("voltguardd --reset failed: \(errs)\n", stderr)
             return 1
         }
-        print("VoltGuard SMC reset verified: CH0J=0, BCLM=100")
+        let ch0jNote: String
+        switch result.ch0jStatus {
+        case .verifiedZero:
+            ch0jNote = "CH0J=0 (verified)"
+        case .notPresent:
+            ch0jNote = "CH0J=not present"
+        case .restrictedUnverified:
+            ch0jNote = "CH0J=restricted by macOS (unverified)"
+        case .failed:
+            ch0jNote = "CH0J=failed"
+        }
+        print("VoltGuard SMC reset complete: BCLM=100 (verified), \(ch0jNote)")
         return 0
     } catch {
         fputs("voltguardd --reset failed: \(error.localizedDescription)\n", stderr)

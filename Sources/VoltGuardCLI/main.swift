@@ -23,6 +23,8 @@ private func printHelp() {
       voltguard discharge <15-95 | off>                Force discharge to target SoC (or stop)
       voltguard calibrate <start [--hold <sec>] | stop>
                                                        Start or stop battery calibration cycle
+      voltguard update [--check] [--from-source] [--force]
+                                                       Check for or install the latest VoltGuard release
       voltguard reset                                  Reset SMC to Apple defaults (BCLM=100, CH0J=0)
       voltguard probe                                  Probe SMC BCLM and CH0J hardware capability
       voltguard help                                   Show this help message
@@ -115,6 +117,9 @@ private func printDaemonStatus(_ status: DaemonStatus) {
     }
     if let hwErr = status.lastHardwareError {
         print("  Hardware Error : \(hwErr)")
+    }
+    if let persistErr = status.lastPersistenceError {
+        print("  Persist Error  : \(persistErr)")
     }
     print("------------------------------------------------------------")
     printTelemetrySection(t)
@@ -470,6 +475,140 @@ private func runCalibrate(args: [String]) -> Int32 {
     }
 }
 
+private func runUpdate(args: [String]) -> Int32 {
+    var checkOnly = false
+    var fromSource = false
+    var force = false
+    for arg in args {
+        switch arg {
+        case "--check":
+            checkOnly = true
+        case "--from-source":
+            fromSource = true
+        case "--force":
+            force = true
+        case "--help", "-h":
+            print("Usage: voltguard update [--check] [--from-source] [--force]")
+            return 0
+        default:
+            fputs("Unknown option for update: \(arg)\n", stderr)
+            return 2
+        }
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    final class ResultBox: @unchecked Sendable {
+        var result: Result<ReleaseUpdateInfo, Error>?
+    }
+    let box = ResultBox()
+
+    Task {
+        do {
+            let info = try await UpdateChecker.fetchLatestRelease()
+            box.result = .success(info)
+        } catch {
+            box.result = .failure(error)
+        }
+        sem.signal()
+    }
+    sem.wait()
+
+    let info: ReleaseUpdateInfo
+    switch box.result {
+    case .success(let fetched):
+        info = fetched
+    case .failure(let error):
+        if fromSource && !checkOnly {
+            fputs("Warning: Could not check GitHub Releases (\(error.localizedDescription)); proceeding with --from-source.\n", stderr)
+            return invokeRemoteInstaller(extraArgs: ["--from-source"])
+        }
+        fputs("Error checking for updates: \(error.localizedDescription)\n", stderr)
+        return 1
+    case .none:
+        fputs("Error: Update check did not complete.\n", stderr)
+        return 1
+    }
+
+    if !info.isUpdateAvailable && !force {
+        print("VoltGuard is up to date (v\(info.currentVersion)).")
+        if checkOnly {
+            print("Latest release: \(info.tagName) (\(info.releaseURL.absoluteString))")
+        }
+        return 0
+    }
+
+    if info.isUpdateAvailable {
+        print("Update available: v\(info.currentVersion) -> v\(info.latestVersion)")
+    } else {
+        print("Reinstalling VoltGuard v\(info.latestVersion) (currently v\(info.currentVersion))")
+    }
+    print("Release: \(info.releaseURL.absoluteString)")
+    if checkOnly {
+        if info.isUpdateAvailable {
+            print("Run `voltguard update` to install.")
+        } else {
+            print("Run `voltguard update --force` to reinstall.")
+        }
+        return 0
+    }
+
+    var installerArgs: [String] = ["--version", info.tagName]
+    if fromSource {
+        installerArgs.append("--from-source")
+    }
+    return invokeRemoteInstaller(extraArgs: installerArgs)
+}
+
+private func invokeRemoteInstaller(extraArgs: [String]) -> Int32 {
+    let scriptURL = "https://raw.githubusercontent.com/\(UpdateChecker.defaultRepo)/main/scripts/remote-install.sh"
+    let tempScript = FileManager.default.temporaryDirectory
+        .appendingPathComponent("voltguard-remote-install-\(UUID().uuidString).sh")
+    defer {
+        try? FileManager.default.removeItem(at: tempScript)
+    }
+
+    let download = Process()
+    download.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+    download.arguments = ["-fsSL", scriptURL, "-o", tempScript.path]
+    download.standardError = FileHandle.standardError
+
+    do {
+        try download.run()
+        download.waitUntilExit()
+    } catch {
+        fputs("Error launching curl to download installer: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+
+    guard download.terminationStatus == 0 else {
+        fputs("Error: Failed to download VoltGuard installer script (curl exit \(download.terminationStatus)).\n", stderr)
+        return download.terminationStatus
+    }
+
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: tempScript.path),
+          let size = attrs[.size] as? NSNumber,
+          size.intValue > 0 else {
+        fputs("Error: Downloaded installer script is empty.\n", stderr)
+        return 1
+    }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/bash")
+    process.arguments = [tempScript.path] + extraArgs
+    process.standardInput = FileHandle.standardInput
+    process.standardOutput = FileHandle.standardOutput
+    process.standardError = FileHandle.standardError
+
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    } catch {
+        fputs("Error launching installer: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+}
+
 private func runReset() -> Int32 {
     let client = VoltGuardIPCClient()
     do {
@@ -542,6 +681,8 @@ case "discharge":
     exit(runDischarge(args: rest))
 case "calibrate", "calibration":
     exit(runCalibrate(args: rest))
+case "update":
+    exit(runUpdate(args: rest))
 case "reset":
     exit(runReset())
 case "probe":

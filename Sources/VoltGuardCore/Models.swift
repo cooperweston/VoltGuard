@@ -485,6 +485,7 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
     public var cellSourceIsSMC: Bool
     public var temperatureC: Double
     public var hasTemperatureReading: Bool
+    public var temperatureIsFresh: Bool
     public var thermistorTempsC: [String: Double]
     public var externalConnected: Bool
     public var isCharging: Bool
@@ -522,6 +523,7 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         cellSourceIsSMC: Bool = false,
         temperatureC: Double = 0,
         hasTemperatureReading: Bool? = nil,
+        temperatureIsFresh: Bool? = nil,
         thermistorTempsC: [String: Double] = [:],
         externalConnected: Bool = false,
         isCharging: Bool = false,
@@ -557,7 +559,9 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         self.cellDeltaMv = cellDeltaMv
         self.cellSourceIsSMC = cellSourceIsSMC
         self.temperatureC = temperatureC
-        self.hasTemperatureReading = hasTemperatureReading ?? (temperatureC > 0 || !thermistorTempsC.isEmpty)
+        let resolvedHasTemp = hasTemperatureReading ?? (temperatureC > 0 || !thermistorTempsC.isEmpty)
+        self.hasTemperatureReading = resolvedHasTemp
+        self.temperatureIsFresh = temperatureIsFresh ?? resolvedHasTemp
         self.thermistorTempsC = thermistorTempsC
         self.externalConnected = externalConnected
         self.isCharging = isCharging
@@ -575,7 +579,7 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         case cycleCount, designCycleCount, designCycleCountReported
         case voltageMv, amperageMa, batteryPowerWatts, systemPowerWatts, adapterPowerWatts
         case adapterRatedWatts, adapterName, adapterVoltageMv, adapterCurrentMa
-        case cellVoltagesMv, cellDeltaMv, cellSourceIsSMC, temperatureC, hasTemperatureReading, thermistorTempsC
+        case cellVoltagesMv, cellDeltaMv, cellSourceIsSMC, temperatureC, hasTemperatureReading, temperatureIsFresh, thermistorTempsC
         case externalConnected, isCharging, fullyCharged, timeRemainingMin, smcBclm, smcCh0j
         case smcBclmFresh, smcCh0jFresh
     }
@@ -612,6 +616,8 @@ public struct BatteryTelemetry: Codable, Sendable, Equatable {
         self.thermistorTempsC = decodedThermistors
         self.hasTemperatureReading = try c.decodeIfPresent(Bool.self, forKey: .hasTemperatureReading)
             ?? (decodedTemp > 0 || !decodedThermistors.isEmpty)
+        self.temperatureIsFresh = try c.decodeIfPresent(Bool.self, forKey: .temperatureIsFresh)
+            ?? self.hasTemperatureReading
         self.externalConnected = try c.decodeIfPresent(Bool.self, forKey: .externalConnected) ?? false
         self.isCharging = try c.decodeIfPresent(Bool.self, forKey: .isCharging) ?? false
         self.fullyCharged = try c.decodeIfPresent(Bool.self, forKey: .fullyCharged) ?? false
@@ -634,6 +640,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
     public var targetBclm: Int
     public var lastAppliedBclm: Int?
     public var lastHardwareError: String?
+    public var lastPersistenceError: String?
     public var lastHardwareVerifiedAt: Date?
     public var sailingHolding: Bool
     public var heatPaused: Bool
@@ -658,6 +665,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         targetBclm: Int = 77,
         lastAppliedBclm: Int? = nil,
         lastHardwareError: String? = nil,
+        lastPersistenceError: String? = nil,
         lastHardwareVerifiedAt: Date? = nil,
         sailingHolding: Bool = false,
         heatPaused: Bool = false,
@@ -681,6 +689,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.targetBclm = targetBclm
         self.lastAppliedBclm = lastAppliedBclm
         self.lastHardwareError = lastHardwareError
+        self.lastPersistenceError = lastPersistenceError
         self.lastHardwareVerifiedAt = lastHardwareVerifiedAt
         self.sailingHolding = sailingHolding
         self.heatPaused = heatPaused
@@ -697,7 +706,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case daemonVersion, daemonPid, uptimeSeconds, configRevision
-        case telemetry, config, mode, targetBclm, lastAppliedBclm, lastHardwareError, lastHardwareVerifiedAt
+        case telemetry, config, mode, targetBclm, lastAppliedBclm, lastHardwareError, lastPersistenceError, lastHardwareVerifiedAt
         case sailingHolding, heatPaused, ch0jCapability, ch0jActive, statusNote
         case lastCalibrationOutcome, lastCalibrationEndedAt, lastFiredScheduleOccurrences
         case estimatedCyclesSaved, protectedHoursOnAC, savingsTrackingSince
@@ -715,6 +724,7 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.targetBclm = try c.decodeIfPresent(Int.self, forKey: .targetBclm) ?? 77
         self.lastAppliedBclm = try c.decodeIfPresent(Int.self, forKey: .lastAppliedBclm)
         self.lastHardwareError = try c.decodeIfPresent(String.self, forKey: .lastHardwareError)
+        self.lastPersistenceError = try c.decodeIfPresent(String.self, forKey: .lastPersistenceError)
         self.lastHardwareVerifiedAt = try c.decodeIfPresent(Date.self, forKey: .lastHardwareVerifiedAt)
         self.sailingHolding = try c.decodeIfPresent(Bool.self, forKey: .sailingHolding) ?? false
         self.heatPaused = try c.decodeIfPresent(Bool.self, forKey: .heatPaused) ?? false

@@ -14,12 +14,21 @@ final class DaemonService: @unchecked Sendable {
     private let batteryReader = BatteryReader()
     private let controller = BatteryController()
 
+    private enum CH0JHardwareState {
+        case unknown
+        case inactive
+        case active
+    }
+
     private var config: VoltGuardConfig
     private var configRevision: UInt64 = 1
     private var runtimeState: ControllerRuntimeState
     private var ch0jCapability: CH0JCapability = .unknown
-    private var ch0jActive = false
+    private var ch0jHardwareState: CH0JHardwareState = .unknown
+    private var ch0jPendingRecovery = false
+    private var ch0jActive: Bool { ch0jHardwareState == .active }
     private var isSleeping = false
+    private var isShuttingDown = false
     private var powerWatcherReady = false
 
     // Tracked hardware application & verification state
@@ -27,6 +36,7 @@ final class DaemonService: @unchecked Sendable {
     private var lastKnownCh0j: Int?
     private var lastAppliedBclm: Int?
     private var lastHardwareError: String?
+    private var lastPersistenceError: String?
     private var lastHardwareVerifiedAt: Date?
     private var lastThermistors: [String: Double] = [:]
 
@@ -61,6 +71,7 @@ final class DaemonService: @unchecked Sendable {
     private var pendingPersistConfig: VoltGuardConfig?
     private var pendingPersistRuntimeState: ControllerRuntimeState?
     private var persistScheduled = false
+    private var persistRetryAttempt = 0
     private var lastPersistedCyclesSaved: Double = 0
     private var lastPersistedProtectedHours: Double = 0
 
@@ -120,13 +131,35 @@ final class DaemonService: @unchecked Sendable {
 
             self.powerWatcherReady = watcherReady
             let probed = self.smc.probeCH0J()
+
+            // Observe actual CH0J hardware state BEFORE applying sleep-protection capability restrictions,
+            // so a leftover cutoff from an abnormal termination is always discovered and recovered.
+            if probed == .notPresent {
+                self.ch0jHardwareState = .inactive
+                self.lastKnownCh0j = nil
+            } else {
+                do {
+                    let ch0j = try self.smc.readCH0J()
+                    self.lastKnownCh0j = Int(ch0j)
+                    self.ch0jHardwareState = (ch0j != 0) ? .active : .inactive
+                    DaemonLogger.info("Initial SMC CH0J = \(ch0j)")
+                } catch SMCError.keyNotFound {
+                    self.ch0jHardwareState = .inactive
+                    self.lastKnownCh0j = nil
+                } catch {
+                    self.ch0jHardwareState = .unknown
+                    self.lastKnownCh0j = nil
+                    DaemonLogger.warn("Initial SMC CH0J read unavailable: \(error.localizedDescription)")
+                }
+            }
+
             if !watcherReady && probed == .supported {
                 DaemonLogger.warn("PowerWatcher unavailable; disabling automatic AC cutoff (CH0J) for sleep safety.")
                 self.ch0jCapability = .restrictedByOS
             } else {
                 self.ch0jCapability = probed
             }
-            DaemonLogger.info("Hardware probe complete: CH0J capability = \(self.ch0jCapability.rawValue) (sleepProtection=\(watcherReady))")
+            DaemonLogger.info("Hardware probe complete: CH0J capability = \(self.ch0jCapability.rawValue) (sleepProtection=\(watcherReady), observed=\(self.ch0jHardwareState))")
 
             if let bclm = try? self.smc.readBCLM() {
                 self.lastKnownBclm = Int(bclm)
@@ -137,10 +170,14 @@ final class DaemonService: @unchecked Sendable {
                 DaemonLogger.warn("Could not read initial SMC BCLM")
             }
 
-            if self.ch0jCapability == .supported, let ch0j = try? self.smc.readCH0J() {
-                self.lastKnownCh0j = Int(ch0j)
-                self.ch0jActive = (ch0j != 0)
-                DaemonLogger.info("Initial SMC CH0J = \(ch0j)")
+            // If CH0J was left active (e.g. after a crash) and we are not permitted or configured to hold it, clear immediately.
+            let shouldRecoverStartupCh0j = self.ch0jHardwareState == .active
+                && (!watcherReady || self.ch0jCapability != .supported || (self.config.dischargeTargetUI == nil && !self.config.calibration.isActive))
+            if shouldRecoverStartupCh0j {
+                DaemonLogger.warn("Detected active SMC CH0J=1 on startup; attempting immediate recovery clear.")
+                if !self.clearCH0JLocked(reason: "startupRecovery") {
+                    DaemonLogger.error("CRITICAL: Unable to clear leftover SMC CH0J=1 during startup recovery")
+                }
             }
 
             self.runControlCycleLocked(forceReapply: true, reason: "startup", forceFullSMC: false)
@@ -170,20 +207,17 @@ final class DaemonService: @unchecked Sendable {
     }
 
     func shutdown(reason: String) {
-        DaemonLogger.info("Shutting down voltguardd (\(reason))...")
+        let alreadyShuttingDown: Bool = stateQueue.sync {
+            if self.isShuttingDown {
+                return true
+            }
+            self.isShuttingDown = true
+            self.timer?.cancel()
+            self.timer = nil
 
-        timer?.cancel()
-        timer = nil
-
-        powerWatcher?.stop()
-        powerWatcher = nil
-
-        ipcServer?.stop()
-        ipcServer = nil
-
-        stateQueue.sync {
-            // Immediately clear CH0J for hardware safety with bounded retries; preserve BCLM across reboot.
-            if self.ch0jActive || self.ch0jCapability == .supported {
+            // Clear CH0J BEFORE stopping PowerWatcher or allowing handleSystemWillSleep to return early,
+            // so a sleep notification arriving during shutdown can never proceed while CH0J is still active.
+            if self.ch0jHardwareState != .inactive || self.ch0jPendingRecovery || self.ch0jCapability == .supported {
                 let cleared = self.clearCH0JLocked(reason: "shutdown")
                 if !cleared {
                     DaemonLogger.error("CRITICAL: Unable to verify SMC CH0J=0 on shutdown")
@@ -193,7 +227,17 @@ final class DaemonService: @unchecked Sendable {
             self.sharedMemory?.close(unlinkFile: true)
             self.sharedMemory = nil
             self.scheduleSaveRuntimeStateLocked()
+            return false
         }
+        guard !alreadyShuttingDown else { return }
+
+        DaemonLogger.info("Shutting down voltguardd (\(reason))...")
+
+        ipcServer?.stop()
+        ipcServer = nil
+
+        powerWatcher?.stop()
+        powerWatcher = nil
 
         flushPendingPersistSync()
         DaemonLogger.info("voltguardd shutdown complete (BCLM preserved).")
@@ -202,7 +246,8 @@ final class DaemonService: @unchecked Sendable {
     // MARK: - Sleep / Wake / Power-Source Handlers
 
     private func handleSystemWillSleep() {
-        stateQueue.sync {
+        let proceeded: Bool = stateQueue.sync {
+            guard !self.isShuttingDown else { return false }
             self.isSleeping = true
             _ = self.clearCH0JLocked(reason: "systemWillSleep")
             self.releaseSleepAssertionLocked()
@@ -211,13 +256,16 @@ final class DaemonService: @unchecked Sendable {
                 self.runControlCycleLocked(forceReapply: true, reason: "systemWillSleep", forceFullSMC: false)
             }
             self.scheduleSaveRuntimeStateLocked()
+            return true
         }
+        guard proceeded else { return }
         // Flush pending config/runtime-state writes synchronously before allowing macOS to suspend.
         flushPendingPersistSync()
     }
 
     private func handleSystemWake() {
         stateQueue.sync {
+            guard !self.isShuttingDown else { return }
             self.isSleeping = false
             self.lastFullSMCRefreshNs = 0
             self.cachedStatusPayload = nil
@@ -228,7 +276,7 @@ final class DaemonService: @unchecked Sendable {
 
     private func handlePowerSourceChanged() {
         stateQueue.async { [weak self] in
-            guard let self, !self.isSleeping else { return }
+            guard let self, !self.isShuttingDown, !self.isSleeping else { return }
             self.lastFullSMCRefreshNs = 0
             self.cachedStatusPayload = nil
             self.runControlCycleLocked(forceReapply: false, reason: "powerSourceChanged", forceFullSMC: false)
@@ -239,6 +287,12 @@ final class DaemonService: @unchecked Sendable {
 
     private func handleIPCCommand(_ command: IPCCommand) -> Data {
         stateQueue.sync {
+            guard !self.isShuttingDown else {
+                return VoltGuardCodec.encodeResponse(
+                    IPCResponse(ok: false, error: "Daemon shutting down"),
+                    appendNewline: true
+                )
+            }
             let nowNs = DispatchTime.now().uptimeNanoseconds
 
             switch command {
@@ -663,9 +717,19 @@ final class DaemonService: @unchecked Sendable {
                     self.lastAppliedBclm = 100
                     self.lastHardwareVerifiedAt = Date()
                 }
-                if resetResult.ch0jCleared {
+                switch resetResult.ch0jStatus {
+                case .verifiedZero:
                     self.lastKnownCh0j = 0
-                    self.ch0jActive = false
+                    self.ch0jHardwareState = .inactive
+                case .notPresent:
+                    self.ch0jCapability = .notPresent
+                    self.lastKnownCh0j = nil
+                    self.ch0jHardwareState = .inactive
+                case .restrictedUnverified:
+                    self.lastKnownCh0j = nil
+                    self.ch0jHardwareState = .unknown
+                case .failed:
+                    break
                 }
                 let hadActiveCalibration = self.config.calibration.isActive
                 // Preserve user's configured chargeLimitUI while disabling VoltGuard & clearing active overrides
@@ -700,9 +764,20 @@ final class DaemonService: @unchecked Sendable {
 
                 self.lastHardwareError = nil
                 _ = self.runControlCycleLocked(forceReapply: false, reason: "resetToDefaults", forceFullSMC: false)
-                DaemonLogger.info("Reset SMC to Apple defaults (BCLM=100, CH0J=0, limiter disabled; preserved saved limit \(self.config.chargeLimitUI)%)")
+                let ch0jSummary: String
+                switch resetResult.ch0jStatus {
+                case .verifiedZero:
+                    ch0jSummary = "CH0J=0 verified"
+                case .notPresent:
+                    ch0jSummary = "CH0J not present"
+                case .restrictedUnverified:
+                    ch0jSummary = "CH0J restricted by macOS (unverified)"
+                case .failed:
+                    ch0jSummary = "CH0J failed"
+                }
+                DaemonLogger.info("Reset SMC to Apple defaults (BCLM=100 verified, \(ch0jSummary), limiter disabled; preserved saved limit \(self.config.chargeLimitUI)%)")
                 return self.encodeResponseLocked(
-                    message: "Restored Apple defaults (BCLM=100, limiter disabled)",
+                    message: "Restored Apple defaults (BCLM=100 verified, \(ch0jSummary), limiter disabled)",
                     nowNs: nowNs
                 )
 
@@ -712,6 +787,7 @@ final class DaemonService: @unchecked Sendable {
                 // lookup falsely upgrade `.restrictedByOS` back to `.supported`.
                 if probed == .notPresent {
                     self.ch0jCapability = .notPresent
+                    self.ch0jHardwareState = .inactive
                 } else if self.ch0jCapability == .restrictedByOS || !self.powerWatcherReady {
                     self.ch0jCapability = .restrictedByOS
                 } else {
@@ -724,7 +800,7 @@ final class DaemonService: @unchecked Sendable {
                 )
                 self.recordFullTelemetryLocked(telemetry, nowNs: nowNs)
                 if telemetry.smcCh0jFresh, let ch0jVal = telemetry.smcCh0j {
-                    self.ch0jActive = (ch0jVal != 0)
+                    self.ch0jHardwareState = (ch0jVal != 0) ? .active : .inactive
                 }
                 let bclmDesc = telemetry.smcBclm.map(String.init) ?? "unreadable"
                 let ch0jDesc = telemetry.smcCh0j.map(String.init) ?? "n/a"
@@ -739,6 +815,7 @@ final class DaemonService: @unchecked Sendable {
     // MARK: - Event-Driven Control Loop & Adaptive Deadline Timer (stateQueue only)
 
     private func runPeriodicTickLocked() {
+        guard !isShuttingDown else { return }
         _ = runControlCycleLocked(
             forceReapply: false,
             reason: "periodic",
@@ -834,6 +911,7 @@ final class DaemonService: @unchecked Sendable {
         forceFullSMC: Bool,
         reuseCurrentTelemetry: Bool = false
     ) -> String? {
+        guard !isShuttingDown else { return nil }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         var telemetry: BatteryTelemetry
 
@@ -905,6 +983,7 @@ final class DaemonService: @unchecked Sendable {
             if telemetry.smcCh0jFresh, let c = telemetry.smcCh0j { lastKnownCh0j = c }
         }
 
+        let evalNow = Date()
         let prevOccurrences = runtimeState.lastFiredScheduleOccurrences
         let prevOutcome = runtimeState.lastCalibrationOutcome
         var decision = controller.evaluate(
@@ -913,8 +992,9 @@ final class DaemonService: @unchecked Sendable {
             state: runtimeState,
             ch0jCapability: ch0jCapability,
             isSleeping: isSleeping,
-            now: Date(),
-            calendar: .current
+            now: evalNow,
+            calendar: .current,
+            applySavings: false
         )
 
         if decision.updatedConfig != config {
@@ -922,6 +1002,183 @@ final class DaemonService: @unchecked Sendable {
             bumpRevisionLocked()
             scheduleSaveConfigLocked()
         }
+        runtimeState = decision.updatedState
+
+        var hardwareError: String? = nil
+        var bclmEnforced = true
+
+        // Helper to apply BCLM and verify via hardware readback before updating verification timestamp
+        func applyBclmIfNeeded(_ target: UInt8, force: Bool) {
+            let currentBclm: UInt8? = {
+                if telemetry.smcBclmFresh, let b = telemetry.smcBclm { return UInt8(clamping: b) }
+                if let known = lastKnownBclm { return UInt8(clamping: known) }
+                return try? smc.readBCLM()
+            }()
+            if !force && currentBclm == target {
+                bclmEnforced = true
+                return
+            }
+            do {
+                try smc.writeBCLM(target)
+                lastAppliedBclm = Int(target)
+                let readback = try smc.readBCLM()
+                telemetry.smcBclm = Int(readback)
+                telemetry.smcBclmFresh = true
+                lastKnownBclm = Int(readback)
+                if readback == target {
+                    bclmEnforced = true
+                    lastHardwareVerifiedAt = Date()
+                    lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                    DaemonLogger.info(
+                        "Applied & verified SMC BCLM: \(currentBclm.map(String.init) ?? "?") -> \(target) " +
+                        "[reason=\(reason), mode=\(decision.mode.rawValue), uiSoC=\(telemetry.uiSoc)%, rawSoC=\(telemetry.rawSoc)%]"
+                    )
+                } else {
+                    bclmEnforced = false
+                    let msg = "SMC BCLM verification mismatch: wrote \(target), read back \(readback)"
+                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                    DaemonLogger.error("\(msg) [\(reason)]")
+                }
+            } catch {
+                bclmEnforced = false
+                let msg = "Failed writing/verifying SMC BCLM=\(target): \(error.localizedDescription)"
+                hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                DaemonLogger.error("\(msg) [\(reason)]")
+            }
+        }
+
+        applyBclmIfNeeded(decision.targetBclm, force: forceReapply)
+
+        // Helper to downgrade CH0J capability and immediately re-evaluate safe manual fallback in the same cycle.
+        func fallbackFromCH0J(to downgradedCapability: CH0JCapability, observedState: CH0JHardwareState) {
+            ch0jCapability = downgradedCapability
+            ch0jHardwareState = observedState
+            decision = controller.evaluate(
+                telemetry: telemetry,
+                config: config,
+                state: runtimeState,
+                ch0jCapability: ch0jCapability,
+                isSleeping: isSleeping,
+                now: evalNow,
+                calendar: .current,
+                applySavings: false
+            )
+            if decision.updatedConfig != config {
+                config = decision.updatedConfig.clamped()
+                bumpRevisionLocked()
+                scheduleSaveConfigLocked()
+            }
+            runtimeState = decision.updatedState
+            applyBclmIfNeeded(decision.targetBclm, force: false)
+        }
+
+        // Apply CH0J only when supported and changed; verify activation with readback. If macOS denies CH0J write
+        // or readback disagrees, immediately downgrade capability and recompute the safe manual fallback.
+        let currentCh0jBool: Bool = {
+            if telemetry.smcCh0jFresh, let raw = telemetry.smcCh0j { return raw != 0 }
+            if ch0jHardwareState == .active { return true }
+            if ch0jHardwareState == .inactive { return false }
+            if ch0jCapability == .supported, let known = lastKnownCh0j { return known != 0 }
+            return false
+        }()
+
+        let desiredCh0j = (!isSleeping && powerWatcherReady && ch0jCapability == .supported) ? decision.targetCh0j : false
+        if desiredCh0j {
+            if forceReapply || !currentCh0jBool || ch0jHardwareState != .active {
+                let wasPreviouslyActive = (ch0jHardwareState == .active || currentCh0jBool)
+                var writeSucceeded = false
+
+                func recoverIfActiveOrAmbiguous(label: String, forceAmbiguous: Bool = false) {
+                    guard writeSucceeded || wasPreviouslyActive || forceAmbiguous else { return }
+                    ch0jHardwareState = .active
+                    ch0jPendingRecovery = true
+                    let cleared = clearCH0JLocked(reason: "\(reason)-\(label)")
+                    if cleared {
+                        ch0jPendingRecovery = false
+                        if ch0jHardwareState == .inactive && ch0jCapability != .notPresent {
+                            telemetry.smcCh0j = 0
+                            telemetry.smcCh0jFresh = true
+                        }
+                    } else {
+                        let clearMsg = "Failed verifying SMC CH0J=0 after \(label)"
+                        hardwareError = hardwareError.map { "\($0); \(clearMsg)" } ?? clearMsg
+                    }
+                }
+
+                do {
+                    try smc.writeCH0J(true)
+                    writeSucceeded = true
+                    let readback = try smc.readCH0J()
+                    if readback != 0 {
+                        ch0jHardwareState = .active
+                        ch0jPendingRecovery = false
+                        lastKnownCh0j = Int(readback)
+                        telemetry.smcCh0j = Int(readback)
+                        telemetry.smcCh0jFresh = true
+                        DaemonLogger.info("Applied & verified SMC CH0J=\(readback) [reason=\(reason), mode=\(decision.mode.rawValue)]")
+                    } else {
+                        let msg = "SMC CH0J activation readback mismatch: wrote 1, read back 0; falling back to manual discharge"
+                        DaemonLogger.warn("\(msg) [\(reason)]")
+                        ch0jPendingRecovery = false
+                        lastKnownCh0j = 0
+                        telemetry.smcCh0j = 0
+                        telemetry.smcCh0jFresh = true
+                        fallbackFromCH0J(to: .restrictedByOS, observedState: .inactive)
+                    }
+                } catch let smcErr as SMCError {
+                    if case .keyNotFound = smcErr, !writeSucceeded, !wasPreviouslyActive {
+                        DaemonLogger.warn("SMC CH0J key not present; downgrading capability to notPresent")
+                        fallbackFromCH0J(to: .notPresent, observedState: .inactive)
+                    } else if case .notPrivileged = smcErr, !writeSucceeded, !wasPreviouslyActive {
+                        DaemonLogger.warn("SMC CH0J write denied by macOS; downgrading capability to restrictedByOS")
+                        fallbackFromCH0J(to: .restrictedByOS, observedState: ch0jHardwareState == .inactive ? .inactive : .unknown)
+                    } else {
+                        // Either writeCH0J(true) succeeded before readback failed, CH0J was already active,
+                        // or the SMC write returned an ambiguous error: immediately attempt verified clear
+                        // and keep retrying on future ticks until confirmed 0 or notPresent.
+                        let label = writeSucceeded ? "ambiguousActivation" : (wasPreviouslyActive ? "activeWriteFailure" : "ambiguousWriteError")
+                        let msg = "SMC CH0J activation failed with uncertain state (\(smcErr.localizedDescription)); attempting immediate safety clear"
+                        hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                        DaemonLogger.error("\(msg) [\(reason)]")
+                        recoverIfActiveOrAmbiguous(label: label, forceAmbiguous: true)
+                        let targetCap: CH0JCapability = (ch0jCapability == .notPresent) ? .notPresent : .restrictedByOS
+                        fallbackFromCH0J(to: targetCap, observedState: ch0jHardwareState)
+                    }
+                } catch {
+                    let msg = "Failed enabling/verifying SMC CH0J: \(error.localizedDescription)"
+                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                    DaemonLogger.error("\(msg) [\(reason)]")
+                    recoverIfActiveOrAmbiguous(
+                        label: writeSucceeded ? "ambiguousActivation" : "ambiguousWriteError",
+                        forceAmbiguous: true
+                    )
+                    let targetCap: CH0JCapability = (ch0jCapability == .notPresent) ? .notPresent : .restrictedByOS
+                    fallbackFromCH0J(to: targetCap, observedState: ch0jHardwareState)
+                }
+            }
+        } else {
+            if currentCh0jBool || ch0jHardwareState == .active || ch0jPendingRecovery {
+                let cleared = clearCH0JLocked(reason: reason)
+                if cleared {
+                    ch0jPendingRecovery = false
+                    if ch0jHardwareState == .inactive && ch0jCapability != .notPresent {
+                        telemetry.smcCh0j = 0
+                        telemetry.smcCh0jFresh = true
+                    }
+                } else {
+                    let msg = "Failed verifying SMC CH0J=0"
+                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
+                }
+            }
+        }
+
+        // Gate savings accumulation on verified hardware enforcement so failed BCLM writes never credit protection.
+        BatteryController.updateSavingsStats(
+            telemetry: telemetry,
+            decision: &decision,
+            hardwareEnforced: bclmEnforced,
+            now: evalNow
+        )
         runtimeState = decision.updatedState
         let savingsDeltaCycles = runtimeState.estimatedCyclesSaved - lastPersistedCyclesSaved
         let savingsDeltaHours = runtimeState.protectedHoursOnAC - lastPersistedProtectedHours
@@ -932,130 +1189,6 @@ final class DaemonService: @unchecked Sendable {
             lastPersistedCyclesSaved = runtimeState.estimatedCyclesSaved
             lastPersistedProtectedHours = runtimeState.protectedHoursOnAC
             scheduleSaveRuntimeStateLocked()
-        }
-
-        var hardwareError: String? = nil
-
-        // Helper to apply BCLM and verify via hardware readback before updating verification timestamp
-        func applyBclmIfNeeded(_ target: UInt8, force: Bool) {
-            let currentBclm: UInt8? = {
-                if telemetry.smcBclmFresh, let b = telemetry.smcBclm { return UInt8(clamping: b) }
-                if let known = lastKnownBclm { return UInt8(clamping: known) }
-                return try? smc.readBCLM()
-            }()
-            guard force || currentBclm != target else { return }
-            do {
-                try smc.writeBCLM(target)
-                lastAppliedBclm = Int(target)
-                let readback = try smc.readBCLM()
-                telemetry.smcBclm = Int(readback)
-                telemetry.smcBclmFresh = true
-                lastKnownBclm = Int(readback)
-                if readback == target {
-                    lastHardwareVerifiedAt = Date()
-                    lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
-                    DaemonLogger.info(
-                        "Applied & verified SMC BCLM: \(currentBclm.map(String.init) ?? "?") -> \(target) " +
-                        "[reason=\(reason), mode=\(decision.mode.rawValue), uiSoC=\(telemetry.uiSoc)%, rawSoC=\(telemetry.rawSoc)%]"
-                    )
-                } else {
-                    let msg = "SMC BCLM verification mismatch: wrote \(target), read back \(readback)"
-                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
-                    DaemonLogger.error("\(msg) [\(reason)]")
-                }
-            } catch {
-                let msg = "Failed writing/verifying SMC BCLM=\(target): \(error.localizedDescription)"
-                hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
-                DaemonLogger.error("\(msg) [\(reason)]")
-            }
-        }
-
-        applyBclmIfNeeded(decision.targetBclm, force: forceReapply)
-
-        // Apply CH0J only when supported and changed; if macOS denies CH0J write, immediately downgrade capability,
-        // recompute safe decision, and apply any updated BCLM in this same cycle.
-        let currentCh0jBool: Bool = {
-            if telemetry.smcCh0jFresh, let raw = telemetry.smcCh0j { return raw != 0 }
-            if ch0jCapability == .supported, let known = lastKnownCh0j { return known != 0 }
-            return ch0jActive
-        }()
-
-        let desiredCh0j = (!isSleeping && powerWatcherReady && ch0jCapability == .supported) ? decision.targetCh0j : false
-        if desiredCh0j {
-            if forceReapply || !currentCh0jBool {
-                do {
-                    try smc.writeCH0J(true)
-                    ch0jActive = true
-                    lastKnownCh0j = 1
-                    telemetry.smcCh0j = 1
-                    telemetry.smcCh0jFresh = true
-                    DaemonLogger.info("Applied SMC CH0J=1 [reason=\(reason), mode=\(decision.mode.rawValue)]")
-                } catch let smcErr as SMCError {
-                    if case .notPrivileged = smcErr {
-                        DaemonLogger.warn("SMC CH0J write denied by macOS; downgrading capability to restrictedByOS")
-                        ch0jCapability = .restrictedByOS
-                        ch0jActive = false
-                        // Immediately re-evaluate and apply the recomputed safe BCLM right now
-                        decision = controller.evaluate(
-                            telemetry: telemetry,
-                            config: config,
-                            state: runtimeState,
-                            ch0jCapability: ch0jCapability,
-                            isSleeping: isSleeping,
-                            now: Date(),
-                            calendar: .current
-                        )
-                        if decision.updatedConfig != config {
-                            config = decision.updatedConfig.clamped()
-                            bumpRevisionLocked()
-                            scheduleSaveConfigLocked()
-                        }
-                        runtimeState = decision.updatedState
-                        applyBclmIfNeeded(decision.targetBclm, force: false)
-                    } else if case .keyNotFound = smcErr {
-                        DaemonLogger.warn("SMC CH0J key not present; downgrading capability to notPresent")
-                        ch0jCapability = .notPresent
-                        ch0jActive = false
-                        decision = controller.evaluate(
-                            telemetry: telemetry,
-                            config: config,
-                            state: runtimeState,
-                            ch0jCapability: ch0jCapability,
-                            isSleeping: isSleeping,
-                            now: Date(),
-                            calendar: .current
-                        )
-                        if decision.updatedConfig != config {
-                            config = decision.updatedConfig.clamped()
-                            bumpRevisionLocked()
-                            scheduleSaveConfigLocked()
-                        }
-                        runtimeState = decision.updatedState
-                        applyBclmIfNeeded(decision.targetBclm, force: false)
-                    } else {
-                        let msg = "Failed enabling SMC CH0J: \(smcErr.localizedDescription)"
-                        hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
-                        DaemonLogger.error("\(msg) [\(reason)]")
-                    }
-                } catch {
-                    let msg = "Failed enabling SMC CH0J: \(error.localizedDescription)"
-                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
-                    DaemonLogger.error("\(msg) [\(reason)]")
-                }
-            } else {
-                ch0jActive = true
-            }
-        } else {
-            if currentCh0jBool || ch0jActive {
-                let cleared = clearCH0JLocked(reason: reason)
-                if cleared {
-                    telemetry.smcCh0j = 0
-                    telemetry.smcCh0jFresh = true
-                } else {
-                    let msg = "Failed verifying SMC CH0J=0"
-                    hardwareError = hardwareError.map { "\($0); \(msg)" } ?? msg
-                }
-            }
         }
 
         lastHardwareError = hardwareError
@@ -1076,32 +1209,42 @@ final class DaemonService: @unchecked Sendable {
     }
 
     /// Clears CH0J=0 with bounded retries and mandatory readback verification.
-    /// Returns `true` ONLY when CH0J is not applicable or hardware readback explicitly confirmed `0`.
+    /// Returns `true` ONLY when CH0J is not present, verified `0` via readback, or OS-restricted while not observed active.
     private func clearCH0JLocked(reason: String) -> Bool {
-        if ch0jCapability == .notPresent || (ch0jCapability == .restrictedByOS && !ch0jActive) {
-            ch0jActive = false
+        if ch0jCapability == .notPresent || (ch0jCapability == .restrictedByOS && ch0jHardwareState == .inactive && !ch0jPendingRecovery) {
+            ch0jHardwareState = .inactive
+            ch0jPendingRecovery = false
             return true
         }
 
-        var needsWrite = ch0jActive
+        var needsWrite = (ch0jHardwareState == .active || ch0jPendingRecovery)
         if !needsWrite {
             do {
                 let raw = try smc.readCH0J()
                 if raw == 0 {
-                    ch0jActive = false
+                    ch0jHardwareState = .inactive
+                    ch0jPendingRecovery = false
                     lastKnownCh0j = 0
                     return true
                 }
+                ch0jHardwareState = .active
+                lastKnownCh0j = Int(raw)
                 needsWrite = true
             } catch SMCError.keyNotFound {
                 ch0jCapability = .notPresent
-                ch0jActive = false
+                ch0jHardwareState = .inactive
+                ch0jPendingRecovery = false
+                lastKnownCh0j = nil
                 return true
             } catch SMCError.notPrivileged {
-                DaemonLogger.warn("SMC CH0J read restricted by macOS while inactive [\(reason)]; downgrading to restrictedByOS")
-                ch0jCapability = .restrictedByOS
-                ch0jActive = false
-                return true
+                if ch0jHardwareState == .unknown && ch0jCapability == .restrictedByOS {
+                    DaemonLogger.warn("SMC CH0J read restricted by macOS while state unknown [\(reason)]; attempting clear probe")
+                    needsWrite = true
+                } else {
+                    DaemonLogger.warn("SMC CH0J read restricted by macOS [\(reason)]; downgrading to restrictedByOS")
+                    ch0jCapability = .restrictedByOS
+                    needsWrite = true
+                }
             } catch {
                 // Unknown hardware state: do NOT assume 0 — attempt bounded clear + readback.
                 DaemonLogger.warn("SMC CH0J pre-clear read failed [\(reason)]: \(error.localizedDescription); attempting clear")
@@ -1111,28 +1254,40 @@ final class DaemonService: @unchecked Sendable {
 
         guard needsWrite else { return true }
 
+        let wasObservedActive = (ch0jHardwareState == .active || ch0jPendingRecovery)
         for attempt in 1...2 {
             do {
                 try smc.writeCH0J(false)
                 let verify = try smc.readCH0J()
                 if verify == 0 {
                     DaemonLogger.info("Cleared & verified SMC CH0J=0 [reason=\(reason)]")
-                    ch0jActive = false
+                    ch0jHardwareState = .inactive
+                    ch0jPendingRecovery = false
                     lastKnownCh0j = 0
                     return true
                 }
+                ch0jHardwareState = .active
+                lastKnownCh0j = Int(verify)
                 DaemonLogger.warn("SMC CH0J readback still \(verify) after clear attempt \(attempt) [\(reason)]")
-            } catch SMCError.notPrivileged where !ch0jActive {
-                DaemonLogger.warn("SMC CH0J clear restricted by macOS while inactive [\(reason)]; downgrading to restrictedByOS")
+            } catch SMCError.keyNotFound {
+                ch0jCapability = .notPresent
+                ch0jHardwareState = .inactive
+                ch0jPendingRecovery = false
+                lastKnownCh0j = nil
+                return true
+            } catch SMCError.notPrivileged where !wasObservedActive {
+                DaemonLogger.warn("SMC CH0J clear restricted by macOS while not observed active [\(reason)]; leaving state unknown")
                 ch0jCapability = .restrictedByOS
-                ch0jActive = false
+                ch0jHardwareState = .unknown
                 return true
             } catch {
                 DaemonLogger.error("Failed clearing/verifying SMC CH0J=0 attempt \(attempt) [\(reason)]: \(error.localizedDescription)")
             }
         }
-        // Retain potentially-active state when hardware readback could not confirm 0
-        ch0jActive = true
+        // Retain active/unknown state when hardware readback could not confirm 0
+        if !wasObservedActive {
+            ch0jHardwareState = .unknown
+        }
         return false
     }
 
@@ -1143,7 +1298,8 @@ final class DaemonService: @unchecked Sendable {
         persistQueue.async { [weak self] in
             guard let self else { return }
             self.pendingPersistConfig = snapshot
-            self.scheduleDrainPersistLocked()
+            self.persistRetryAttempt = 0
+            self.scheduleDrainPersistLocked(delayMs: 50)
         }
     }
 
@@ -1152,25 +1308,36 @@ final class DaemonService: @unchecked Sendable {
         persistQueue.async { [weak self] in
             guard let self else { return }
             self.pendingPersistRuntimeState = snapshot
-            self.scheduleDrainPersistLocked()
+            self.persistRetryAttempt = 0
+            self.scheduleDrainPersistLocked(delayMs: 50)
         }
     }
 
-    private func scheduleDrainPersistLocked() {
+    private func scheduleDrainPersistLocked(delayMs: Int) {
         guard !persistScheduled else { return }
         persistScheduled = true
-        persistQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
-            self?.drainPersistQueueLocked()
+        persistQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+            self?.drainPersistQueueLocked(isFinalFlush: false)
         }
     }
 
-    private func drainPersistQueueLocked() {
+    private func drainPersistQueueLocked(isFinalFlush: Bool) {
         persistScheduled = false
+        var errors: [String] = []
+        var hadFailure = false
+
         if let toSave = pendingPersistConfig {
             pendingPersistConfig = nil
             do {
                 try ConfigStore.save(toSave)
             } catch {
+                hadFailure = true
+                // Retain failed snapshot unless a newer snapshot already superseded it.
+                if pendingPersistConfig == nil {
+                    pendingPersistConfig = toSave
+                }
+                let msg = "Config save failed: \(error.localizedDescription)"
+                errors.append(msg)
                 DaemonLogger.error("Failed to persist config to \(VoltGuardPaths.configPath): \(error.localizedDescription)")
             }
         }
@@ -1179,14 +1346,42 @@ final class DaemonService: @unchecked Sendable {
             do {
                 try ConfigStore.saveRuntimeState(stateToSave)
             } catch {
+                hadFailure = true
+                if pendingPersistRuntimeState == nil {
+                    pendingPersistRuntimeState = stateToSave
+                }
+                let msg = "Runtime state save failed: \(error.localizedDescription)"
+                errors.append(msg)
                 DaemonLogger.error("Failed to persist runtime state to \(VoltGuardPaths.runtimeStatePath): \(error.localizedDescription)")
+            }
+        }
+
+        let combinedError: String? = errors.isEmpty ? nil : errors.joined(separator: "; ")
+        if hadFailure {
+            if !isFinalFlush && persistRetryAttempt < 5 {
+                persistRetryAttempt += 1
+                let backoffMs = min(16_000, 1_000 * (1 << (persistRetryAttempt - 1)))
+                scheduleDrainPersistLocked(delayMs: backoffMs)
+            }
+        } else {
+            persistRetryAttempt = 0
+        }
+
+        if !isFinalFlush {
+            stateQueue.async { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                if self.lastPersistenceError != combinedError {
+                    self.lastPersistenceError = combinedError
+                    self.cachedStatusPayload = nil
+                    self.publishSharedMemoryLocked(nowNs: DispatchTime.now().uptimeNanoseconds, notifyIfChanged: false)
+                }
             }
         }
     }
 
     private func flushPendingPersistSync() {
         persistQueue.sync {
-            self.drainPersistQueueLocked()
+            self.drainPersistQueueLocked(isFinalFlush: true)
         }
     }
 
@@ -1218,12 +1413,17 @@ final class DaemonService: @unchecked Sendable {
         guard hasSleepAssertion else { return }
         let id = sleepAssertionID
         let ret = IOPMAssertionRelease(id)
-        hasSleepAssertion = false
-        sleepAssertionID = 0
         if ret == kIOReturnSuccess {
+            hasSleepAssertion = false
+            sleepAssertionID = 0
             DaemonLogger.info("Released PreventUserIdleSystemSleep assertion (id=\(id))")
+        } else if ret == kIOReturnNotFound || ret == kIOReturnBadArgument {
+            hasSleepAssertion = false
+            sleepAssertionID = 0
+            DaemonLogger.warn("PreventUserIdleSystemSleep assertion (id=\(id)) already invalid (IOReturn=\(ret))")
         } else {
-            DaemonLogger.warn("IOPMAssertionRelease failed for id=\(id) (IOReturn=\(ret))")
+            // Preserve assertion ID for recoverable errors so subsequent ticks/sleep/shutdown retry release.
+            DaemonLogger.warn("IOPMAssertionRelease failed for id=\(id) (IOReturn=\(ret)); retaining ID for retry")
         }
     }
 
@@ -1285,6 +1485,7 @@ final class DaemonService: @unchecked Sendable {
             targetBclm: targetBclm,
             lastAppliedBclm: lastAppliedBclm,
             lastHardwareError: lastHardwareError,
+            lastPersistenceError: lastPersistenceError,
             lastHardwareVerifiedAt: lastHardwareVerifiedAt,
             sailingHolding: runtimeState.sailingHolding,
             heatPaused: runtimeState.heatPaused,

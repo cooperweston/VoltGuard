@@ -146,7 +146,8 @@ public struct BatteryController: Sendable {
         ch0jCapability: CH0JCapability,
         isSleeping: Bool = false,
         now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        applySavings: Bool = true
     ) -> ControllerDecision {
         var decision = evaluateCore(
             telemetry: telemetry,
@@ -157,16 +158,32 @@ public struct BatteryController: Sendable {
             now: now,
             calendar: calendar
         )
-        Self.updateSavingsStats(telemetry: telemetry, decision: &decision, now: now)
+        if applySavings {
+            Self.updateSavingsStats(
+                telemetry: telemetry,
+                decision: &decision,
+                hardwareEnforced: true,
+                now: now
+            )
+        }
         return decision
     }
 
-    /// Estimates cumulative equivalent full battery cycles spared since install by combining:
-    /// 1. High-voltage float & trickle micro-cycle stress avoided while held below 100% on wall power.
-    /// 2. Reduced cyclic wear per partial charge capped below 100% (`ΔmAh / designCapacityMah`).
-    private static func updateSavingsStats(
+    /// Heuristic estimate of cumulative equivalent full battery cycles spared since install.
+    ///
+    /// Assumptions (heuristic wear-relief model, not a direct electrochemical measurement):
+    /// 1. High-voltage float & trickle micro-cycle stress avoided while held below 98% on wall power
+    ///    (baseline `0.018` equiv. cycles/hr scaled by SoC relief, plus `0.002`/hr in Sailing Mode and
+    ///    `0.006`/hr while Heat Protection is actively pausing charging).
+    /// 2. Reduced cyclic wear per partial charge capped below 100% (`ΔmAh / designCapacityMah` scaled by
+    ///    up to `0.75` based on limit reduction below 100%).
+    ///
+    /// Callers enforcing hardware limits must pass `hardwareEnforced: false` whenever `BCLM` verification
+    /// fails so unapplied protection is never credited.
+    public static func updateSavingsStats(
         telemetry: BatteryTelemetry,
         decision: inout ControllerDecision,
+        hardwareEnforced: Bool = true,
         now: Date
     ) {
         if decision.updatedState.savingsTrackingSince == nil {
@@ -183,7 +200,8 @@ public struct BatteryController: Sendable {
         let prevHourlyRate = decision.updatedState.lastSavingsHourlyRate
         let prevWearRatio = decision.updatedState.lastSavingsWearRatio
 
-        let protectedActive = cfg.enabled
+        let protectedActive = hardwareEnforced
+            && cfg.enabled
             && !cfg.topUpActive
             && !cfg.calibration.isActive
             && decision.targetBclm < 100
@@ -336,9 +354,10 @@ public struct BatteryController: Sendable {
             )
         }
 
-        // Step 2: Update Heat Protection hysteresis state (require valid positive temperature to clear latch)
+        // Step 2: Update Heat Protection hysteresis state.
+        // Require a valid, fresh (non-cached) positive temperature reading before releasing the thermal latch.
         if updatedConfig.heatProtectionEnabled {
-            if telemetry.hasTemperatureReading && telemetry.temperatureC > 0 {
+            if telemetry.hasTemperatureReading && telemetry.temperatureIsFresh && telemetry.temperatureC > 0 {
                 if telemetry.temperatureC >= updatedConfig.heatProtectionMaxTempC {
                     updatedState.heatPaused = true
                 } else if updatedState.heatPaused && telemetry.temperatureC <= updatedConfig.heatProtectionResumeTempC {

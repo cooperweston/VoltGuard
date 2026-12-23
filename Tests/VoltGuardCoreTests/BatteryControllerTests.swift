@@ -1777,4 +1777,230 @@ final class BatteryControllerTests: XCTestCase {
         let afterRestart = controller.evaluate(telemetry: onAC, config: cfg, state: restored, ch0jCapability: .restrictedByOS, now: t0.addingTimeInterval(6 * 3600))
         XCTAssertEqual(afterRestart.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
     }
+
+    func testUpdateCheckerVersionComparison() {
+        XCTAssertEqual(UpdateChecker.normalizeVersion("v1.2.3"), "1.2.3")
+        XCTAssertEqual(UpdateChecker.normalizeVersion(" 1.2.3 "), "1.2.3")
+
+        XCTAssertTrue(UpdateChecker.isVersion("1.2.1", newerThan: "1.2.0"))
+        XCTAssertTrue(UpdateChecker.isVersion("v1.3.0", newerThan: "1.2.9"))
+        XCTAssertTrue(UpdateChecker.isVersion("2.0.0", newerThan: "1.99.99"))
+        XCTAssertTrue(UpdateChecker.isVersion("1.2.0", newerThan: "1.2.0-rc1"))
+
+        XCTAssertFalse(UpdateChecker.isVersion("1.2.0", newerThan: "1.2.0"))
+        XCTAssertFalse(UpdateChecker.isVersion("v1.2.0", newerThan: "1.2.0"))
+        XCTAssertFalse(UpdateChecker.isVersion("1.1.9", newerThan: "1.2.0"))
+        XCTAssertFalse(UpdateChecker.isVersion("1.2.0-beta1", newerThan: "1.2.0"))
+
+        // SemVer 2.0.0 build metadata must be ignored for precedence (M8)
+        XCTAssertEqual(UpdateChecker.SemanticVersion("1.2.3+build.5"), UpdateChecker.SemanticVersion("1.2.3"))
+        XCTAssertFalse(UpdateChecker.isVersion("1.2.3+build.5", newerThan: "1.2.3"))
+        XCTAssertFalse(UpdateChecker.isVersion("1.2.3", newerThan: "1.2.3+build.5"))
+        XCTAssertTrue(UpdateChecker.isVersion("1.2.4+20261223", newerThan: "1.2.3+build.99"))
+
+        // Deterministic SemVer prerelease ordering: numeric < alphanumeric, numeric compared numerically
+        XCTAssertTrue(UpdateChecker.isVersion("1.2.0-rc.10", newerThan: "1.2.0-rc.2"))
+        XCTAssertTrue(UpdateChecker.isVersion("1.2.0-beta", newerThan: "1.2.0-1"))
+        XCTAssertTrue(UpdateChecker.isVersion("1.2.0-alpha.1", newerThan: "1.2.0-alpha"))
+
+        // Malformed tags must be rejected rather than coerced to 0
+        XCTAssertNil(UpdateChecker.SemanticVersion("not-a-version"))
+        XCTAssertNil(UpdateChecker.SemanticVersion("1.2.abc"))
+        XCTAssertNil(UpdateChecker.SemanticVersion("1.2.3+"))
+        XCTAssertNil(UpdateChecker.SemanticVersion("1.2.3-"))
+        XCTAssertFalse(UpdateChecker.isVersion("not-a-version", newerThan: "0.0.0"))
+        XCTAssertFalse(UpdateChecker.isVersion("1.2.abc", newerThan: "1.2.0"))
+    }
+
+    func testCachedTemperatureCannotClearHeatProtectionLatch() {
+        let cfg = VoltGuardConfig(
+            enabled: true,
+            chargeLimitUI: 80,
+            hardwareOffset: 3,
+            heatProtectionEnabled: true,
+            heatProtectionMaxTempC: 40.0,
+            heatProtectionResumeTempC: 36.0
+        )
+
+        // Fresh 41°C reading trips heat protection latch
+        let hotFresh = BatteryTelemetry(
+            uiSoc: 60,
+            rawSoc: 57,
+            temperatureC: 41.0,
+            hasTemperatureReading: true,
+            temperatureIsFresh: true,
+            externalConnected: true,
+            isCharging: true
+        )
+        let dHot = controller.evaluate(
+            telemetry: hotFresh,
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .restrictedByOS
+        )
+        XCTAssertTrue(dHot.updatedState.heatPaused)
+        XCTAssertEqual(dHot.mode, .heatProtected)
+
+        // Cached 30°C reading (temperatureIsFresh == false) MUST NOT clear the latch
+        let coolCached = BatteryTelemetry(
+            uiSoc: 60,
+            rawSoc: 57,
+            temperatureC: 30.0,
+            hasTemperatureReading: true,
+            temperatureIsFresh: false,
+            externalConnected: true,
+            isCharging: false
+        )
+        let dCached = controller.evaluate(
+            telemetry: coolCached,
+            config: cfg,
+            state: dHot.updatedState,
+            ch0jCapability: .restrictedByOS
+        )
+        XCTAssertTrue(dCached.updatedState.heatPaused, "Cached temperature must not release active heat protection")
+        XCTAssertEqual(dCached.mode, .heatProtected)
+
+        // Fresh 35°C reading clears the latch cleanly
+        let coolFresh = BatteryTelemetry(
+            uiSoc: 60,
+            rawSoc: 57,
+            temperatureC: 35.0,
+            hasTemperatureReading: true,
+            temperatureIsFresh: true,
+            externalConnected: true,
+            isCharging: true
+        )
+        let dResumed = controller.evaluate(
+            telemetry: coolFresh,
+            config: cfg,
+            state: dCached.updatedState,
+            ch0jCapability: .restrictedByOS
+        )
+        XCTAssertFalse(dResumed.updatedState.heatPaused)
+        XCTAssertEqual(dResumed.targetBclm, 77)
+        XCTAssertEqual(dResumed.mode, .charging)
+    }
+
+    func testSavingsDoesNotCreditFailedHardwareEnforcement() {
+        let t0 = Date(timeIntervalSince1970: 1_797_832_000)
+        let cfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, hardwareOffset: 3)
+        let tel = BatteryTelemetry(
+            uiSoc: 80,
+            rawSoc: 77,
+            currentCapacityMah: 6000,
+            maxCapacityMah: 7500,
+            designCapacityMah: 8790,
+            temperatureC: 32.0,
+            externalConnected: true,
+            isCharging: false
+        )
+
+        var d0 = controller.evaluate(
+            telemetry: tel,
+            config: cfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .restrictedByOS,
+            now: t0,
+            applySavings: false
+        )
+        BatteryController.updateSavingsStats(telemetry: tel, decision: &d0, hardwareEnforced: true, now: t0)
+
+        // 5 hours later, hardware write/readback failed -> must credit 0
+        let t1 = t0.addingTimeInterval(5 * 3600)
+        var d1 = controller.evaluate(
+            telemetry: tel,
+            config: cfg,
+            state: d0.updatedState,
+            ch0jCapability: .restrictedByOS,
+            now: t1,
+            applySavings: false
+        )
+        BatteryController.updateSavingsStats(telemetry: tel, decision: &d1, hardwareEnforced: false, now: t1)
+        XCTAssertEqual(d1.updatedState.protectedHoursOnAC, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(d1.updatedState.estimatedCyclesSaved, 0.0, accuracy: 0.0001)
+    }
+
+    func testSMCKeyDataLayoutOffsetsAndShortResponseValidation() {
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.size, 80)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.alignment, 4)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.key), 0)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.vers), 4)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.pLimitData), 12)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.keyInfo), 28)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.result), 40)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.status), 41)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.data8), 42)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.data32), 44)
+        XCTAssertEqual(MemoryLayout<SMCKeyData_t>.offset(of: \.bytes), 48)
+
+        // Short outSize must throw invalidDataSize even if kr == kIOReturnSuccess and result == 0
+        XCTAssertThrowsError(try SMCClient.validateResult(key: "BCLM", kr: kIOReturnSuccess, result: 0, outSize: 40)) { error in
+            guard case SMCError.invalidDataSize(let key, let expected, let actual) = error else {
+                XCTFail("Expected invalidDataSize, got \(error)")
+                return
+            }
+            XCTAssertEqual(key, "BCLM")
+            XCTAssertEqual(expected, 80)
+            XCTAssertEqual(actual, 40)
+        }
+        XCTAssertNoThrow(try SMCClient.validateResult(key: "BCLM", kr: kIOReturnSuccess, result: 0, outSize: 80))
+    }
+
+    func testSharedMemoryWriterEnforcesExclusiveOwnership() {
+        let shmPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voltguard-lock-\(UUID().uuidString).shm").path
+        defer { _ = unlink(shmPath) }
+
+        guard let first = SharedMemoryWriter(path: shmPath) else {
+            XCTFail("First SharedMemoryWriter should succeed")
+            return
+        }
+        // Second writer on the same live file must be rejected via flock(LOCK_EX | LOCK_NB)
+        XCTAssertNil(SharedMemoryWriter(path: shmPath), "Duplicate writer must be rejected while first writer holds lock")
+
+        first.close(unlinkFile: false)
+
+        // Once closed, a new writer can acquire exclusive ownership cleanly
+        guard let second = SharedMemoryWriter(path: shmPath) else {
+            XCTFail("Second SharedMemoryWriter should succeed after first closes")
+            return
+        }
+        second.close(unlinkFile: true)
+    }
+
+    func testFastJSONRejectsMalformedUTF8AndUnescapedControlCharsAndRoundTripsNewFields() throws {
+        // 1. Unescaped control character (0x0A newline) inside JSON string must fail
+        let rawControl = Data("{\"ok\":true,\"message\":\"line1\nline2\"}".utf8)
+        XCTAssertThrowsError(try VoltGuardCodec.decodeResponse(from: rawControl))
+
+        // 2. Invalid UTF-8 byte sequence (0xFF 0xFE) inside JSON string must fail
+        var badUTF8 = Data("{\"ok\":true,\"message\":\"".utf8)
+        badUTF8.append(contentsOf: [0xFF, 0xFE])
+        badUTF8.append(Data("\"}".utf8))
+        XCTAssertThrowsError(try VoltGuardCodec.decodeResponse(from: badUTF8))
+
+        // 3. Valid \uXXXX surrogate pair falls back cleanly to Foundation and matches Foundation decode
+        let surrogateJSON = Data("{\"ok\":true,\"message\":\"Hi \\uD83D\\uDD0B\"}".utf8)
+        let decodedSurrogate = try VoltGuardCodec.decodeResponse(from: surrogateJSON)
+        XCTAssertEqual(decodedSurrogate.message, "Hi 🔋")
+
+        // 4. Round-trip temperatureIsFresh + lastPersistenceError
+        let status = DaemonStatus(
+            telemetry: BatteryTelemetry(
+                temperatureC: 35.0,
+                hasTemperatureReading: true,
+                temperatureIsFresh: false
+            ),
+            lastPersistenceError: "Disk full"
+        )
+        let encoded = VoltGuardCodec.encodeResponse(IPCResponse(ok: true, status: status))
+        let decodedFast = try VoltGuardCodec.decodeResponse(from: encoded)
+        XCTAssertEqual(decodedFast.status?.telemetry.temperatureIsFresh, false)
+        XCTAssertEqual(decodedFast.status?.lastPersistenceError, "Disk full")
+
+        let fDec = JSONDecoder(); fDec.dateDecodingStrategy = .iso8601
+        let decodedFoundation = try fDec.decode(IPCResponse.self, from: encoded)
+        XCTAssertEqual(decodedFoundation.status?.telemetry.temperatureIsFresh, false)
+        XCTAssertEqual(decodedFoundation.status?.lastPersistenceError, "Disk full")
+    }
 }

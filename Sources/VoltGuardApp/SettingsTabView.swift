@@ -111,6 +111,57 @@ struct SettingsTabView: View {
             }
 
             Section {
+                LabeledContent("Installed Version") {
+                    Text("v\(VoltGuardPaths.version)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle(
+                    "Automatically check for updates",
+                    isOn: Binding(
+                        get: { model.automaticallyCheckForUpdates },
+                        set: { viewModel.setAutomaticallyCheckForUpdates($0) }
+                    )
+                )
+
+                if let update = model.availableUpdate, update.isUpdateAvailable {
+                    LabeledContent("Available Update") {
+                        HStack(spacing: 8) {
+                            Text("v\(update.latestVersion)")
+                                .monospacedDigit()
+                                .foregroundStyle(Color.accentColor)
+                            Button("Download…") {
+                                viewModel.openUpdateDownload()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    LabeledContent("Status") {
+                        HStack(spacing: 8) {
+                            if model.isCheckingForUpdates {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if let msg = model.lastUpdateCheckMessage {
+                                Text(msg)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("Check Now") {
+                                viewModel.checkForUpdates(manual: true)
+                            }
+                            .disabled(model.isCheckingForUpdates)
+                        }
+                    }
+                }
+            } header: {
+                Text("Software Updates")
+            } footer: {
+                Text("When enabled, VoltGuard checks GitHub Releases every 6 hours for new versions. No telemetry or device identifiers are sent.")
+            }
+
+            Section {
                 LabeledContent("Optimized Battery Charging") {
                     Button("Open Battery Settings…") {
                         viewModel.openMacOSBatterySettings()

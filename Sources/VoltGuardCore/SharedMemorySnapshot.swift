@@ -153,6 +153,11 @@ private enum ShmLayout {
 }
 
 /// Single-writer SeqLock publisher used by `voltguardd` to expose live status via `mmap`.
+///
+/// Exclusive writer ownership across processes/instances is enforced via non-blocking `flock(LOCK_EX | LOCK_NB)`.
+/// Note on memory ordering: the SeqLock protocol pairs `CVoltGuardAtomics` release/acquire sequence counters
+/// with non-atomic payload copies, relying on VoltGuard's Intel (`x86_64`) TSO target architecture where
+/// torn reads are detected and retried by `SharedMemoryReader`.
 public final class SharedMemoryWriter: @unchecked Sendable {
     public let path: String
     private let lock = NSLock()
@@ -166,7 +171,7 @@ public final class SharedMemoryWriter: @unchecked Sendable {
         let rawFd = Darwin.open(path, openFlags, mode_t(0o644))
         guard rawFd >= 0 else { return nil }
 
-        // Validate the opened descriptor BEFORE changing permissions or truncating so
+        // Validate the opened descriptor BEFORE locking, changing permissions, or truncating so
         // root never modifies symlinks, hardlinked files, or files owned/writable by others.
         var st = stat()
         guard fstat(rawFd, &st) == 0,
@@ -174,6 +179,12 @@ public final class SharedMemoryWriter: @unchecked Sendable {
               st.st_uid == geteuid(),
               st.st_nlink == 1,
               (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
+            Darwin.close(rawFd)
+            return nil
+        }
+
+        // Enforce single-writer exclusivity across both threads and duplicate daemon processes.
+        guard flock(rawFd, LOCK_EX | LOCK_NB) == 0 else {
             Darwin.close(rawFd)
             return nil
         }
@@ -304,12 +315,13 @@ public final class SharedMemoryWriter: @unchecked Sendable {
             munmap(ptr, ShmLayout.regionSize)
             basePtr = nil
         }
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
-        }
         if unlinkFile {
             _ = unlink(path)
+        }
+        if fd >= 0 {
+            _ = flock(fd, LOCK_UN)
+            Darwin.close(fd)
+            fd = -1
         }
     }
 }

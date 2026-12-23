@@ -98,6 +98,40 @@ struct PopoverContentView: View {
 
     private var connectedContent: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // Software Update Banner
+            if let update = configModel.availableUpdate,
+               update.isUpdateAvailable,
+               !configModel.updateBannerDismissed {
+                AppleGroupSurface(padding: 10, tint: Color.accentColor) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("VoltGuard v\(update.latestVersion) available")
+                                .font(.callout.weight(.medium))
+                            Text("Currently running v\(update.currentVersion)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Download") {
+                            viewModel.openUpdateDownload()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button {
+                            viewModel.dismissUpdateBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss update notice")
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
+
             // Disabled Engine Explanation Banner
             if !configModel.config.enabled {
                 AppleGroupSurface(padding: 10) {

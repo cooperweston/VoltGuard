@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override for dry-run build (e.g. 1.2.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Package macOS (x86_64)
+    runs-on: macos-15-intel
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          SOURCE_VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' Sources/VoltGuardCore/Models.swift | head -n 1)"
+          if [[ -z "${SOURCE_VERSION}" ]]; then
+            echo "Error: Could not read VoltGuardPaths.version from Sources/VoltGuardCore/Models.swift" >&2
+            exit 1
+          fi
+
+          ALLOW_MISMATCH=false
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VERSION="${GITHUB_REF#refs/tags/v}"
+            if [[ "${RAW_VERSION}" != "${SOURCE_VERSION}" ]]; then
+              echo "Error: Tag v${RAW_VERSION} disagrees with VoltGuardPaths.version (${SOURCE_VERSION}) in Models.swift." >&2
+              exit 1
+            fi
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            RAW_VERSION="${INPUT_VERSION#v}"
+            if [[ "${RAW_VERSION}" != "${SOURCE_VERSION}" ]]; then
+              ALLOW_MISMATCH=true
+            fi
+          else
+            RAW_VERSION="${SOURCE_VERSION}"
+          fi
+
+          if [[ ! "${RAW_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Error: Invalid semantic version '${RAW_VERSION}'." >&2
+            exit 1
+          fi
+
+          printf 'version=%s\n' "${RAW_VERSION}" >> "$GITHUB_OUTPUT"
+          printf 'allow_mismatch=%s\n' "${ALLOW_MISMATCH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${RAW_VERSION} (source: ${SOURCE_VERSION}, dry-run mismatch allowed: ${ALLOW_MISMATCH})"
+
+      - name: Show Swift toolchain
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build x86_64 release binaries
+        run: swift build -c release --arch x86_64
+
+      - name: Package release artifacts (.tar.gz + .pkg + SHA256SUMS)
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          ALLOW_MISMATCH: ${{ steps.version.outputs.allow_mismatch }}
+        run: |
+          chmod +x scripts/package-release.sh
+          EXTRA_ARGS=()
+          if [[ "${ALLOW_MISMATCH}" == "true" ]]; then
+            EXTRA_ARGS+=(--allow-version-mismatch)
+          fi
+          ./scripts/package-release.sh \
+            --version "${RELEASE_VERSION}" \
+            --skip-build \
+            --output-dir dist \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Verify release artifacts
+        env:
+          EXPECTED_VER: ${{ steps.version.outputs.version }}
+          ALLOW_MISMATCH: ${{ steps.version.outputs.allow_mismatch }}
+        run: |
+          cd dist
+          shasum -a 256 -c SHA256SUMS.txt
+          PKG_FILE="VoltGuard-${EXPECTED_VER}-x86_64.pkg"
+          pkgutil --expand-full "${PKG_FILE}" /tmp/voltguard-pkg-check
+          PAYLOAD="/tmp/voltguard-pkg-check/VoltGuard-component.pkg/Payload"
+          lipo -archs "${PAYLOAD}/usr/local/bin/voltguardd" | grep -q x86_64
+          lipo -archs "${PAYLOAD}/usr/local/bin/voltguard" | grep -q x86_64
+          lipo -archs "${PAYLOAD}/Applications/VoltGuard.app/Contents/MacOS/VoltGuardApp" | grep -q x86_64
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${PAYLOAD}/Applications/VoltGuard.app/Contents/Info.plist")"
+          test "${BUNDLE_VER}" = "${EXPECTED_VER}"
+          if [[ "${ALLOW_MISMATCH}" != "true" ]]; then
+            test "$("${PAYLOAD}/usr/local/bin/voltguardd" --version | awk '{print $2}')" = "${EXPECTED_VER}"
+            test "$("${PAYLOAD}/usr/local/bin/voltguard" --version | awk '{print $2}')" = "${EXPECTED_VER}"
+          fi
+          rm -rf /tmp/voltguard-pkg-check
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoltGuard-${{ steps.version.outputs.version }}-x86_64
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: VoltGuard-${{ needs.build.outputs.version }}-x86_64
+          path: dist
+
+      - name: Verify checksums before publishing
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/VoltGuard-${{ needs.build.outputs.version }}-x86_64.tar.gz
+            dist/VoltGuard-${{ needs.build.outputs.version }}-x86_64.pkg
+            dist/SHA256SUMS.txt

@@ -335,7 +335,9 @@ extension VoltGuardViewModel {
             if enabled {
                 if isBundledApp {
                     try service.register()
-                    unloadAndRemoveLegacyLaunchAgent()
+                    try? unloadAndRemoveLegacyLaunchAgent { [weak self] in
+                        self?.refreshLaunchAtLoginStatus()
+                    }
                     refreshLaunchAtLoginStatus()
                     if configModel.launchAtLoginStatus == .requiresApproval {
                         showTransientBanner("Approve VoltGuard in System Settings → Login Items.")
@@ -351,7 +353,9 @@ extension VoltGuardViewModel {
                 if isBundledApp && (service.status == .enabled || service.status == .requiresApproval) {
                     try service.unregister()
                 }
-                unloadAndRemoveLegacyLaunchAgent()
+                try unloadAndRemoveLegacyLaunchAgent { [weak self] in
+                    self?.refreshLaunchAtLoginStatus()
+                }
                 refreshLaunchAtLoginStatus()
                 showTransientBanner("Launch at login disabled.")
             }
@@ -362,9 +366,13 @@ extension VoltGuardViewModel {
         }
     }
 
-    private func unloadAndRemoveLegacyLaunchAgent() {
+    private func unloadAndRemoveLegacyLaunchAgent(completion: (@MainActor () -> Void)? = nil) throws {
         let path = Self.legacyLaunchAgentURL.path
         guard FileManager.default.fileExists(atPath: path) else { return }
+        // Remove the plist synchronously before backgrounding launchctl bootout so
+        // refreshLaunchAtLoginStatus() immediately reflects the disabled state and a
+        // subsequent re-enable cannot race with a delayed background file removal.
+        try FileManager.default.removeItem(atPath: path)
         let uid = getuid()
         let label = Self.legacyLaunchAgentLabel
         DispatchQueue.global(qos: .utility).async {
@@ -375,7 +383,11 @@ extension VoltGuardViewModel {
             proc.standardError = Pipe()
             try? proc.run()
             proc.waitUntilExit()
-            try? FileManager.default.removeItem(atPath: path)
+            if let completion {
+                Task { @MainActor in
+                    completion()
+                }
+            }
         }
     }
 

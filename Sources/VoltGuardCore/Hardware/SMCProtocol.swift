@@ -10,6 +10,7 @@ public enum SMCError: Error, LocalizedError, Sendable {
     case invalidKey(String)
     case invalidDataSize(key: String, expected: Int, actual: Int)
     case invalidDataType(key: String, type: String)
+    case inconsistentDualKey(key1: String, value1: UInt8, key2: String, value2: UInt8)
 
     public var errorDescription: String? {
         switch self {
@@ -29,6 +30,8 @@ public enum SMCError: Error, LocalizedError, Sendable {
             return "Unexpected SMC data size for '\(key)': expected \(expected), got \(actual)"
         case .invalidDataType(let key, let type):
             return "Unsupported SMC data type '\(type)' for key '\(key)'"
+        case .inconsistentDualKey(let key1, let value1, let key2, let value2):
+            return String(format: "Inconsistent SMC dual-key state: %@=0x%02x, %@=0x%02x", key1, value1, key2, value2)
         }
     }
 }
@@ -175,6 +178,16 @@ public protocol SMCControlling: AnyObject, Sendable {
         includeBCLM: Bool,
         includeCH0J: Bool
     ) -> SMCTelemetrySnapshot
+    func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> SMCTelemetrySnapshot
 }
 
 public extension SMCControlling {
@@ -252,6 +265,27 @@ public extension SMCControlling {
     ) -> SMCTelemetrySnapshot {
         readTelemetrySnapshot(
             includePower: includeSystemPower || includeAdapterPower || includeBatteryPower,
+            includeThermistors: includeThermistors,
+            includeCells: includeCells,
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J
+        )
+    }
+
+    func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> SMCTelemetrySnapshot {
+        readTelemetrySnapshot(
+            includeSystemPower: includeSystemPower,
+            includeAdapterPower: includeAdapterPower,
+            includeBatteryPower: includeBatteryPower,
             includeThermistors: includeThermistors,
             includeCells: includeCells,
             includeBCLM: includeBCLM,

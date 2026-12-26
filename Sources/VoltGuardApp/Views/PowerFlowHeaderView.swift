@@ -19,9 +19,9 @@ struct PowerFlowHeaderView: View {
         case .onBattery:
             return "Running on battery"
         case .charging:
-            return "Charging to \(s.chargeLimitUI)%"
+            return "Charging to \(s.effectiveChargeLimitUI)%"
         case .holdingOnAC:
-            return "Charging on hold at \(s.chargeLimitUI)%"
+            return "Charging on hold at \(s.effectiveChargeLimitUI)%"
         case .sailing:
             return "Charging resumes at \(s.sailingLowerBound)%"
         case .pausedOnAC:
@@ -43,7 +43,7 @@ struct PowerFlowHeaderView: View {
         var parts: [String] = []
 
         if s.mode == .charging, let mins = s.estimatedMinutesToLimit, let fmt = VoltGuardFormatters.timeRemaining(mins) {
-            parts.append("\(fmt) to \(s.chargeLimitUI)%")
+            parts.append("\(fmt) to \(s.effectiveChargeLimitUI)%")
         } else if s.mode == .topUp, s.isCharging, let fmt = VoltGuardFormatters.timeRemaining(s.systemTimeRemainingMin) {
             parts.append("\(fmt) until full")
         } else if !s.externalConnected, let fmt = VoltGuardFormatters.timeRemaining(s.systemTimeRemainingMin) {
@@ -183,10 +183,10 @@ struct PowerFlowHeaderView: View {
                         fraction: s.hasSocReading ? Double(s.uiSoc) / 100.0 : 0,
                         tint: s.mode.batteryBarTint,
                         height: 8,
-                        limitFraction: (s.limitEnabled && s.chargeLimitUI < 100)
-                            ? Double(s.chargeLimitUI) / 100.0
+                        limitFraction: (s.limitEnabled && s.effectiveChargeLimitUI < 100)
+                            ? Double(s.effectiveChargeLimitUI) / 100.0
                             : nil,
-                        sailingLowerFraction: (s.limitEnabled && s.sailingModeEnabled && s.chargeLimitUI < 100)
+                        sailingLowerFraction: (s.limitEnabled && s.sailingModeEnabled && s.chargeControlBackend.supportsSailingWindow && s.chargeLimitUI < 100)
                             ? Double(s.sailingLowerBound) / 100.0
                             : nil,
                         accessibilityTitle: "Battery charge",
@@ -199,10 +199,13 @@ struct PowerFlowHeaderView: View {
                 }
             }
 
-            // Persistent hardware write failure banner (honest SMC error propagation)
+            // Persistent hardware write failure banner (honest error propagation)
             if s.connectionState.isConnected, let hwErr = s.lastHardwareError {
+                let errorPrefix = s.chargeControlBackend == .appleSiliconPowerUI
+                    ? "Could not apply charge limit"
+                    : "Could not apply SMC change"
                 inlineNotice(
-                    text: "Could not apply SMC change: \(hwErr)",
+                    text: "\(errorPrefix): \(hwErr)",
                     tint: VoltGuardColors.red,
                     icon: "exclamationmark.triangle.fill",
                     dismissible: false

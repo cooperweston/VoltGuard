@@ -9,6 +9,7 @@ final class SimulatedPowerUI: PowerUIControlling, @unchecked Sendable {
     var enabled: Bool
     var failSetLimit: Error?
     var failDisable: Error?
+    private(set) var getLimitCalls = 0
     private(set) var setLimitCalls: [Int] = []
     private(set) var disableCalls = 0
 
@@ -29,6 +30,7 @@ final class SimulatedPowerUI: PowerUIControlling, @unchecked Sendable {
 
     func getLimit() throws -> (limit: Int, enabled: Bool) {
         lock.lock(); defer { lock.unlock() }
+        getLimitCalls += 1
         return (limit, enabled)
     }
 
@@ -64,6 +66,16 @@ final class SimulatedSMC: SMCControlling, @unchecked Sendable {
     var writeAdapterCutoffError: Error?
     var writeBCLMError: Error?
     var eventLog: EventRecorder?
+    struct SnapshotCall: Equatable {
+        var includeBCLM: Bool
+        var includeCH0J: Bool
+        var adapterCutoffKey: AdapterCutoffKey?
+    }
+
+    private(set) var readBCLMCalls = 0
+    private(set) var readChargingInhibitedCalls = 0
+    private(set) var readFirmwareCalls = 0
+    private(set) var snapshotCalls: [SnapshotCall] = []
     private(set) var bclmWrites: [UInt8] = []
     private(set) var adapterCutoffWrites: [Bool] = []
     private(set) var chargingInhibitedWrites: [Bool] = []
@@ -94,6 +106,7 @@ final class SimulatedSMC: SMCControlling, @unchecked Sendable {
 
     func readBCLM() throws -> UInt8 {
         lock.lock(); defer { lock.unlock() }
+        readBCLMCalls += 1
         return forcedReadbackBCLM ?? bclm
     }
 
@@ -149,6 +162,7 @@ final class SimulatedSMC: SMCControlling, @unchecked Sendable {
 
     func readChargingInhibited(backend: ChargeControlBackend) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
+        readChargingInhibitedCalls += 1
         return chargingInhibited
     }
 
@@ -162,6 +176,7 @@ final class SimulatedSMC: SMCControlling, @unchecked Sendable {
 
     func readFirmwareChargeLimit() throws -> SMCFirmwareLimitState {
         lock.lock(); defer { lock.unlock() }
+        readFirmwareCalls += 1
         return firmwareState
     }
 
@@ -221,11 +236,38 @@ final class SimulatedSMC: SMCControlling, @unchecked Sendable {
         includeBCLM: Bool,
         includeCH0J: Bool
     ) -> SMCTelemetrySnapshot {
+        readTelemetrySnapshot(
+            includeSystemPower: includePower,
+            includeAdapterPower: includePower,
+            includeBatteryPower: includePower,
+            includeThermistors: includeThermistors,
+            includeCells: includeCells,
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J,
+            adapterCutoffKey: nil
+        )
+    }
+
+    func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> SMCTelemetrySnapshot {
         lock.lock(); defer { lock.unlock() }
+        snapshotCalls.append(SnapshotCall(
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J,
+            adapterCutoffKey: adapterCutoffKey
+        ))
         return SMCTelemetrySnapshot(
-            systemW: includePower ? 32.0 : nil,
-            adapterW: includePower ? 60.0 : nil,
-            batteryW: includePower ? 28.0 : nil,
+            systemW: includeSystemPower ? 32.0 : nil,
+            adapterW: includeAdapterPower ? 60.0 : nil,
+            batteryW: includeBatteryPower ? 28.0 : nil,
             thermistors: includeThermistors ? ["TB0T": 34.5, "TB1T": 33.8] : [:],
             cellVoltages: includeCells ? [4080, 4081, 4080] : [],
             bclm: includeBCLM ? Int(forcedReadbackBCLM ?? bclm) : nil,
@@ -235,9 +277,15 @@ final class SimulatedSMC: SMCControlling, @unchecked Sendable {
 }
 
 final class SimulatedBatteryReader: BatteryReading, @unchecked Sendable {
+    struct RecordedRead: Sendable {
+        var strategy: SMCReadStrategy
+        var adapterCutoffKey: AdapterCutoffKey?
+    }
+
     private let lock = NSLock()
     var telemetry: BatteryTelemetry
     private(set) var readCount = 0
+    private(set) var recordedReads: [RecordedRead] = []
 
     init(
         telemetry: BatteryTelemetry = BatteryTelemetry(
@@ -277,19 +325,69 @@ final class SimulatedBatteryReader: BatteryReading, @unchecked Sendable {
         ch0jCapability: CH0JCapability,
         strategy: SMCReadStrategy
     ) -> BatteryTelemetry {
+        readTelemetry(smc: smc, ch0jCapability: ch0jCapability, strategy: strategy, adapterCutoffKey: nil)
+    }
+
+    func readTelemetry(
+        smc: (any SMCControlling)?,
+        ch0jCapability: CH0JCapability,
+        strategy: SMCReadStrategy,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> BatteryTelemetry {
         lock.lock()
         defer { lock.unlock() }
         readCount += 1
+        recordedReads.append(RecordedRead(strategy: strategy, adapterCutoffKey: adapterCutoffKey))
         var copy = telemetry
         copy.timestamp = Date()
         if let smc {
-            if let b = try? smc.readBCLM() {
-                copy.smcBclm = Int(b)
-                copy.smcBclmFresh = true
-            }
-            if ch0jCapability == .supported, let c = try? smc.readCH0J() {
-                copy.smcCh0j = Int(c)
-                copy.smcCh0jFresh = true
+            switch strategy {
+            case .full:
+                let snap = smc.readTelemetrySnapshot(
+                    includeSystemPower: true,
+                    includeAdapterPower: copy.externalConnected,
+                    includeBatteryPower: true,
+                    includeThermistors: true,
+                    includeCells: false,
+                    includeBCLM: true,
+                    includeCH0J: ch0jCapability == .supported,
+                    adapterCutoffKey: adapterCutoffKey
+                )
+                copy.smcBclm = snap.bclm
+                copy.smcBclmFresh = (snap.bclm != nil)
+                copy.smcCh0j = snap.ch0j
+                copy.smcCh0jFresh = (snap.ch0j != nil)
+            case .fast(let knownBclm, let knownCh0j, _):
+                copy.smcBclm = knownBclm
+                copy.smcCh0j = knownCh0j
+            case .powerOnly(let knownBclm, let knownCh0j, _):
+                copy.smcBclm = knownBclm
+                copy.smcCh0j = knownCh0j
+            case .controlLoop(let knownBclm, let knownCh0j, _, _, _, let verifyBclm, let readBclm):
+                copy.smcBclm = knownBclm
+                copy.smcCh0j = knownCh0j
+                let needBclm = readBclm && (verifyBclm || knownBclm == nil)
+                let needCh0j = verifyBclm && (ch0jCapability == .supported)
+                if needBclm || needCh0j {
+                    let snap = smc.readTelemetrySnapshot(
+                        includeSystemPower: false,
+                        includeAdapterPower: false,
+                        includeBatteryPower: false,
+                        includeThermistors: false,
+                        includeCells: false,
+                        includeBCLM: needBclm,
+                        includeCH0J: needCh0j,
+                        adapterCutoffKey: adapterCutoffKey
+                    )
+                    if let b = snap.bclm {
+                        copy.smcBclm = b
+                        copy.smcBclmFresh = true
+                    }
+                    if let c = snap.ch0j {
+                        copy.smcCh0j = c
+                        copy.smcCh0jFresh = true
+                    }
+                }
             }
         }
         return copy

@@ -289,6 +289,7 @@ struct PopoverContentView: View {
         let lower = cfg.sailingLowerBound()
         let inactiveAt100 = cfg.chargeLimitUI >= 100
         let inactiveAtMinLimit = lower >= cfg.chargeLimitUI
+        let supported = configModel.chargeControlBackend.supportsSailingWindow
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -306,11 +307,13 @@ struct PopoverContentView: View {
                             Text("Charge window")
                                 .font(.callout)
                                 .foregroundStyle(.primary)
-                            Text(cfg.sailingModeEnabled
-                                 ? (inactiveAt100
-                                    ? "Inactive at 100% limit"
-                                    : (inactiveAtMinLimit ? "Inactive at \(cfg.chargeLimitUI)% limit" : "Resumes charging at \(lower)%"))
-                                 : "Off")
+                            Text(!supported
+                                 ? "Unavailable with \(configModel.chargeControlBackend.shortBadgeLabel)"
+                                 : (cfg.sailingModeEnabled
+                                    ? (inactiveAt100
+                                       ? "Inactive at 100% limit"
+                                       : (inactiveAtMinLimit ? "Inactive at \(cfg.chargeLimitUI)% limit" : "Resumes charging at \(lower)%"))
+                                    : "Off"))
                                 .font(.caption)
                                 .foregroundStyle(VoltGuardColors.secondaryText)
                                 .monospacedDigit()
@@ -332,7 +335,7 @@ struct PopoverContentView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .disabled(!configModel.isConnected || !cfg.enabled)
+                .disabled(!configModel.isConnected || !cfg.enabled || !supported)
             }
             .padding(.vertical, 5)
 
@@ -354,16 +357,18 @@ struct PopoverContentView: View {
                         )
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
-                        .disabled(!configModel.isConnected || !cfg.enabled || !cfg.sailingModeEnabled)
+                        .disabled(!configModel.isConnected || !cfg.enabled || !cfg.sailingModeEnabled || !supported)
                         .accessibilityLabel("Resume charging at")
                         .accessibilityValue("\(lower) percent")
                     }
 
-                    Text(inactiveAt100
-                         ? "Charge window is inactive while the charge limit is 100%."
-                         : (inactiveAtMinLimit
-                            ? "Charge window is inactive while the charge limit is \(cfg.chargeLimitUI)%."
-                            : "Lets charge drift from \(cfg.chargeLimitUI)% down to \(lower)% on wall power (Sailing Mode) to avoid micro-cycles."))
+                    Text(!supported
+                         ? "Charge Window is unavailable when using \(configModel.chargeControlBackend.displayName), which manages a single upper limit."
+                         : (inactiveAt100
+                            ? "Charge window is inactive while the charge limit is 100%."
+                            : (inactiveAtMinLimit
+                               ? "Charge window is inactive while the charge limit is \(cfg.chargeLimitUI)%."
+                               : "Lets charge drift from \(cfg.chargeLimitUI)% down to \(lower)% on wall power (Sailing Mode) to avoid micro-cycles.")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

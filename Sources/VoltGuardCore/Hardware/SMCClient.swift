@@ -57,6 +57,7 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
 
     internal let lock = NSLock()
     private var connection: io_connect_t = 0
+    private let testCallHandler: (@Sendable (SMCKeyData_t) -> (kern_return_t, SMCKeyData_t, Int))?
     // SMC key metadata (dataSize/dataType) is fixed for a given firmware version,
     // so caching avoids redundant GetKeyInfo kernel calls.
     internal var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
@@ -83,6 +84,15 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             throw SMCError.openFailed(kr)
         }
         self.connection = conn
+        self.testCallHandler = nil
+        self.keyInfoCache.reserveCapacity(16)
+    }
+
+    internal init(
+        testCallHandler: @escaping @Sendable (SMCKeyData_t) -> (kern_return_t, SMCKeyData_t, Int)
+    ) {
+        self.connection = 0
+        self.testCallHandler = testCallHandler
         self.keyInfoCache.reserveCapacity(16)
     }
 
@@ -198,7 +208,8 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
             includeThermistors: includeThermistors,
             includeCells: includeCells,
             includeBCLM: includeBCLM,
-            includeCH0J: includeCH0J
+            includeCH0J: includeCH0J,
+            adapterCutoffKey: nil
         )
     }
 
@@ -210,6 +221,28 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         includeCells: Bool,
         includeBCLM: Bool,
         includeCH0J: Bool
+    ) -> SMCTelemetrySnapshot {
+        readTelemetrySnapshot(
+            includeSystemPower: includeSystemPower,
+            includeAdapterPower: includeAdapterPower,
+            includeBatteryPower: includeBatteryPower,
+            includeThermistors: includeThermistors,
+            includeCells: includeCells,
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J,
+            adapterCutoffKey: nil
+        )
+    }
+
+    public func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool,
+        adapterCutoffKey: AdapterCutoffKey?
     ) -> SMCTelemetrySnapshot {
         lock.lock()
         defer { lock.unlock() }
@@ -239,8 +272,12 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
         if includeBCLM, let (_, size, bytes) = try? readKeyRawLocked(code: FourCC.bclm, keyName: "BCLM"), size >= 1 {
             snap.bclm = Int(bytes.0)
         }
-        if includeCH0J, let (_, size, bytes) = try? readKeyRawLocked(code: FourCC.ch0j, keyName: "CH0J"), size >= 1 {
-            snap.ch0j = Int(bytes.0)
+        if includeCH0J {
+            let cutoffKey = adapterCutoffKey ?? .ch0j
+            let code = Self.fourCC(for: cutoffKey)
+            if let (_, size, bytes) = try? readKeyRawLocked(code: code, keyName: cutoffKey.rawValue), size >= 1 {
+                snap.ch0j = Int(bytes.0)
+            }
         }
         return snap
     }
@@ -301,6 +338,9 @@ public final class SMCClient: SMCControlling, @unchecked Sendable {
     }
 
     internal func callSMCLocked(_ input: SMCKeyData_t) -> (kern_return_t, SMCKeyData_t, Int) {
+        if let testCallHandler {
+            return testCallHandler(input)
+        }
         guard connection != 0 else {
             return (kIOReturnNotOpen, SMCKeyData_t(), 0)
         }

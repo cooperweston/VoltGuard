@@ -16,7 +16,8 @@ public enum SMCReadStrategy: Sendable {
         cachedThermistors: [String: Double],
         heatCheckThresholdC: Double?,
         heatPaused: Bool = false,
-        verifyBclm: Bool
+        verifyBclm: Bool,
+        readBclm: Bool = true
     )
 }
 
@@ -26,7 +27,24 @@ public protocol BatteryReading: Sendable {
         ch0jCapability: CH0JCapability,
         strategy: SMCReadStrategy
     ) -> BatteryTelemetry
+    func readTelemetry(
+        smc: (any SMCControlling)?,
+        ch0jCapability: CH0JCapability,
+        strategy: SMCReadStrategy,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> BatteryTelemetry
     func readDiagnosticDump() -> BatteryIORegistryDiagnostics
+}
+
+public extension BatteryReading {
+    func readTelemetry(
+        smc: (any SMCControlling)?,
+        ch0jCapability: CH0JCapability,
+        strategy: SMCReadStrategy,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> BatteryTelemetry {
+        readTelemetry(smc: smc, ch0jCapability: ch0jCapability, strategy: strategy)
+    }
 }
 
 public struct BatteryReader: BatteryReading, Sendable {
@@ -108,6 +126,20 @@ public struct BatteryReader: BatteryReading, Sendable {
         ch0jCapability: CH0JCapability = .unknown,
         strategy: SMCReadStrategy = .full
     ) -> BatteryTelemetry {
+        readTelemetry(
+            smc: smc,
+            ch0jCapability: ch0jCapability,
+            strategy: strategy,
+            adapterCutoffKey: nil
+        )
+    }
+
+    public func readTelemetry(
+        smc: (any SMCControlling)?,
+        ch0jCapability: CH0JCapability,
+        strategy: SMCReadStrategy,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> BatteryTelemetry {
         let includeExtended: Bool
         switch strategy {
         case .controlLoop:
@@ -151,7 +183,8 @@ public struct BatteryReader: BatteryReading, Sendable {
                     includeThermistors: true,
                     includeCells: needSmcCells,
                     includeBCLM: true,
-                    includeCH0J: ch0jCapability == .supported
+                    includeCH0J: ch0jCapability == .supported,
+                    adapterCutoffKey: adapterCutoffKey
                 )
                 smcSystemW = snap.systemW
                 smcAdapterW = raw.externalConnected ? snap.adapterW : 0.0
@@ -189,7 +222,7 @@ public struct BatteryReader: BatteryReading, Sendable {
                 smcBatteryW = snap.batteryW
             }
 
-        case .controlLoop(let knownBclm, let knownCh0j, let cachedThermistors, let heatThresholdC, let heatPaused, let verifyBclm):
+        case .controlLoop(let knownBclm, let knownCh0j, let cachedThermistors, let heatThresholdC, let heatPaused, let verifyBclm, let readBclm):
             smcBclm = knownBclm
             smcCh0j = knownCh0j
             smcThermistors = cachedThermistors
@@ -201,7 +234,7 @@ public struct BatteryReader: BatteryReading, Sendable {
                     guard let live = iokitTempC, live > 0 else { return true }
                     return live >= (threshold - 4.0)
                 }()
-                let needBclm = verifyBclm || (knownBclm == nil)
+                let needBclm = readBclm && (verifyBclm || (knownBclm == nil))
                 let needCh0j = verifyBclm && (ch0jCapability == .supported)
                 if needThermistors || needBclm || needCh0j {
                     let snap = smc.readTelemetrySnapshot(
@@ -211,7 +244,8 @@ public struct BatteryReader: BatteryReading, Sendable {
                         includeThermistors: needThermistors,
                         includeCells: false,
                         includeBCLM: needBclm,
-                        includeCH0J: needCh0j
+                        includeCH0J: needCh0j,
+                        adapterCutoffKey: adapterCutoffKey
                     )
                     if needThermistors && !snap.thermistors.isEmpty {
                         smcThermistors = snap.thermistors

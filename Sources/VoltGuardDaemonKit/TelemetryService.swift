@@ -49,7 +49,8 @@ public final class TelemetryService {
                 knownBclm: enforcer.lastKnownBclm,
                 knownCh0j: enforcer.lastKnownCh0j,
                 cachedThermistors: lastThermistors
-            )
+            ),
+            adapterCutoffKey: enforcer.adapterCutoffKey
         )
         let powerStillFresh = lastPowerRefreshNs != 0 && (nowNs &- lastPowerRefreshNs) < Self.fastStatusTTLNs
         if powerStillFresh {
@@ -79,7 +80,8 @@ public final class TelemetryService {
                 knownBclm: enforcer.lastKnownBclm,
                 knownCh0j: enforcer.lastKnownCh0j,
                 cachedThermistors: lastThermistors
-            )
+            ),
+            adapterCutoffKey: enforcer.adapterCutoffKey
         )
         lastTelemetry = t
         lastFastRefreshNs = nowNs
@@ -100,7 +102,8 @@ public final class TelemetryService {
         let fresh = reader.readTelemetry(
             smc: smc,
             ch0jCapability: enforcer.ch0jCapability,
-            strategy: .full
+            strategy: .full,
+            adapterCutoffKey: enforcer.adapterCutoffKey
         )
         recordFullTelemetry(fresh, nowNs: nowNs, enforcer: enforcer)
         return true
@@ -114,7 +117,8 @@ public final class TelemetryService {
         let fresh = reader.readTelemetry(
             smc: smc,
             ch0jCapability: enforcer.ch0jCapability,
-            strategy: .full
+            strategy: .full,
+            adapterCutoffKey: enforcer.adapterCutoffKey
         )
         recordFullTelemetry(fresh, nowNs: nowNs, enforcer: enforcer)
         return fresh
@@ -137,8 +141,8 @@ public final class TelemetryService {
             return readFull(nowNs: nowNs, smc: smc, enforcer: enforcer)
         }
 
-        let verifyBclm = forceReapply
-            || (enforcer.lastKnownBclm == nil)
+        let verifyHardware = forceReapply
+            || !enforcer.hasKnownChargeControlState
             || (enforcer.lastBclmVerifyNs == 0)
             || ((nowNs &- enforcer.lastBclmVerifyNs) >= Self.bclmVerifyIntervalNs)
         let heatCheckThreshold: Double? = config.heatProtectionEnabled
@@ -154,8 +158,10 @@ public final class TelemetryService {
                 cachedThermistors: lastThermistors,
                 heatCheckThresholdC: heatCheckThreshold,
                 heatPaused: heatPaused,
-                verifyBclm: verifyBclm
-            )
+                verifyBclm: verifyHardware,
+                readBclm: enforcer.chargeControlBackend.isIntelBCLM
+            ),
+            adapterCutoffKey: enforcer.adapterCutoffKey
         )
         let powerStillFresh = lastPowerRefreshNs != 0
             && (nowNs &- lastPowerRefreshNs) < Self.fastStatusTTLNs

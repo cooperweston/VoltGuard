@@ -198,4 +198,176 @@ final class SMCAndBatteryReaderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fastTelemetry.temperatureC, 10.0)
         XCTAssertLessThanOrEqual(fastTelemetry.temperatureC, 90.0)
     }
+
+    // MARK: - Real SMCClient Dual-Key CH0B+CH0C & Adapter Cutoff Snapshot Tests
+
+    private final class FakeSMCRegisterBank: @unchecked Sendable {
+        private let lock = NSLock()
+        var values: [UInt32: UInt8]
+        var failWriteKeys: Set<UInt32> = []
+        var stickyWriteIgnoreKeys: Set<UInt32> = []
+        private(set) var readKeys: [UInt32] = []
+        private(set) var writes: [(key: UInt32, value: UInt8)] = []
+
+        init(values: [UInt32: UInt8]) {
+            self.values = values
+        }
+
+        func handle(_ input: SMCKeyData_t) -> (kern_return_t, SMCKeyData_t, Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            var out = SMCKeyData_t()
+            out.key = input.key
+            let size = MemoryLayout<SMCKeyData_t>.size
+
+            switch input.data8 {
+            case SMCClient.kSMCGetKeyInfo:
+                guard values[input.key] != nil else {
+                    out.result = SMCClient.kSMCKeyNotFoundResult
+                    return (kIOReturnSuccess, out, size)
+                }
+                out.keyInfo.dataSize = 1
+                out.keyInfo.dataType = SMCClient.FourCC.ui8
+                out.result = 0
+                return (kIOReturnSuccess, out, size)
+
+            case SMCClient.kSMCReadKey:
+                guard let v = values[input.key] else {
+                    out.result = SMCClient.kSMCKeyNotFoundResult
+                    return (kIOReturnSuccess, out, size)
+                }
+                readKeys.append(input.key)
+                out.keyInfo.dataSize = 1
+                out.keyInfo.dataType = SMCClient.FourCC.ui8
+                out.bytes.0 = v
+                out.result = 0
+                return (kIOReturnSuccess, out, size)
+
+            case SMCClient.kSMCWriteKey:
+                guard values[input.key] != nil else {
+                    out.result = SMCClient.kSMCKeyNotFoundResult
+                    return (kIOReturnSuccess, out, size)
+                }
+                writes.append((key: input.key, value: input.bytes.0))
+                if failWriteKeys.contains(input.key) {
+                    out.result = SMCClient.kSMCNotWritableResult
+                    return (kIOReturnSuccess, out, size)
+                }
+                if !stickyWriteIgnoreKeys.contains(input.key) {
+                    values[input.key] = input.bytes.0
+                }
+                out.result = 0
+                return (kIOReturnSuccess, out, size)
+
+            default:
+                out.result = 0x01
+                return (kIOReturnSuccess, out, size)
+            }
+        }
+    }
+
+    func testSMCClientCH0BDualKeyReadWriteRollbackAndResetVerification() throws {
+        let bank = FakeSMCRegisterBank(values: [
+            SMCClient.FourCC.ch0b: 0x00,
+            SMCClient.FourCC.ch0c: 0x00,
+        ])
+        let smc = SMCClient { bank.handle($0) }
+
+        // Both clear -> false
+        XCTAssertEqual(try smc.readChargingInhibited(backend: .appleSiliconCH0B), false)
+
+        // Dual-key write true writes both CH0B and CH0C = 0x02
+        try smc.writeChargingInhibited(true, backend: .appleSiliconCH0B)
+        XCTAssertEqual(bank.values[SMCClient.FourCC.ch0b], 0x02)
+        XCTAssertEqual(bank.values[SMCClient.FourCC.ch0c], 0x02)
+        XCTAssertEqual(try smc.readChargingInhibited(backend: .appleSiliconCH0B), true)
+
+        // Split state (CH0B=0x00, CH0C=0x02) must throw inconsistentDualKey instead of reporting false
+        bank.values[SMCClient.FourCC.ch0b] = 0x00
+        bank.values[SMCClient.FourCC.ch0c] = 0x02
+        XCTAssertThrowsError(try smc.readChargingInhibited(backend: .appleSiliconCH0B)) { error in
+            guard case SMCError.inconsistentDualKey(let k1, let v1, let k2, let v2) = error else {
+                return XCTFail("Expected inconsistentDualKey, got \(error)")
+            }
+            XCTAssertEqual(k1, "CH0B")
+            XCTAssertEqual(v1, 0x00)
+            XCTAssertEqual(k2, "CH0C")
+            XCTAssertEqual(v2, 0x02)
+        }
+
+        // Rollback: start both clear (0x00), fail CH0C write -> CH0B must be rolled back to 0x00
+        bank.values[SMCClient.FourCC.ch0b] = 0x00
+        bank.values[SMCClient.FourCC.ch0c] = 0x00
+        bank.failWriteKeys = [SMCClient.FourCC.ch0c]
+        XCTAssertThrowsError(try smc.writeChargingInhibited(true, backend: .appleSiliconCH0B)) { error in
+            guard case SMCError.notPrivileged = error else {
+                return XCTFail("Expected notPrivileged from CH0C write failure, got \(error)")
+            }
+        }
+        XCTAssertEqual(bank.values[SMCClient.FourCC.ch0b], 0x00, "CH0B must be rolled back when CH0C write fails")
+        XCTAssertEqual(bank.values[SMCClient.FourCC.ch0c], 0x00)
+
+        // Reset verification: if CH0C stays non-zero after reset write, resetHardwareToAppleDefaults must fail
+        bank.failWriteKeys = []
+        bank.values[SMCClient.FourCC.ch0b] = 0x02
+        bank.values[SMCClient.FourCC.ch0c] = 0x02
+        bank.stickyWriteIgnoreKeys = [SMCClient.FourCC.ch0c]
+        let reset = smc.resetHardwareToAppleDefaults(
+            backend: .appleSiliconCH0B,
+            adapterKey: nil,
+            ch0jCapability: .notPresent,
+            powerUI: nil
+        )
+        XCTAssertFalse(reset.bclmApplied, "Reset must fail verification when CH0C remains non-zero")
+        XCTAssertFalse(reset.succeeded)
+        XCTAssertTrue(reset.bclmError?.contains("CH0C") == true, "Expected CH0C error, got: \(String(describing: reset.bclmError))")
+    }
+
+    func testSMCClientReadTelemetrySnapshotReadsRequestedAdapterCutoffKey() {
+        let bank = FakeSMCRegisterBank(values: [
+            SMCClient.FourCC.ch0i: 0x01,
+            SMCClient.FourCC.chie: 0x08,
+            SMCClient.FourCC.ch0j: 0x00,
+        ])
+        let smc = SMCClient { bank.handle($0) }
+
+        let snapCH0I = smc.readTelemetrySnapshot(
+            includeSystemPower: false,
+            includeAdapterPower: false,
+            includeBatteryPower: false,
+            includeThermistors: false,
+            includeCells: false,
+            includeBCLM: false,
+            includeCH0J: true,
+            adapterCutoffKey: .ch0i
+        )
+        XCTAssertEqual(snapCH0I.ch0j, 0x01)
+        XCTAssertEqual(bank.readKeys.last, SMCClient.FourCC.ch0i)
+
+        let snapCHIE = smc.readTelemetrySnapshot(
+            includeSystemPower: false,
+            includeAdapterPower: false,
+            includeBatteryPower: false,
+            includeThermistors: false,
+            includeCells: false,
+            includeBCLM: false,
+            includeCH0J: true,
+            adapterCutoffKey: .chie
+        )
+        XCTAssertEqual(snapCHIE.ch0j, 0x08)
+        XCTAssertEqual(bank.readKeys.last, SMCClient.FourCC.chie)
+
+        let snapCH0J = smc.readTelemetrySnapshot(
+            includeSystemPower: false,
+            includeAdapterPower: false,
+            includeBatteryPower: false,
+            includeThermistors: false,
+            includeCells: false,
+            includeBCLM: false,
+            includeCH0J: true,
+            adapterCutoffKey: .ch0j
+        )
+        XCTAssertEqual(snapCH0J.ch0j, 0x00)
+        XCTAssertEqual(bank.readKeys.last, SMCClient.FourCC.ch0j)
+    }
 }

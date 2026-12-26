@@ -141,7 +141,18 @@ private func printDaemonStatus(_ status: DaemonStatus) {
         print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (\(status.chargeControlBackend.shortBadgeLabel): \(switchState))")
     } else if status.chargeControlBackend == .appleSiliconPowerUI {
         let discrete = status.supportedNativeLimits.isEmpty ? "default" : status.supportedNativeLimits.map(String.init).joined(separator: ",")
-        print("  Charge Limit   : \(c.enabled ? "\(c.chargeLimitUI)%" : "Disabled") (PowerUI limits: [\(discrete)])")
+        let effectiveLimit = c.enabled
+            ? (status.lastAppliedBclm ?? PowerUIClient.snapLimit(c.chargeLimitUI, to: status.supportedNativeLimits))
+            : 100
+        let limitDesc: String
+        if !c.enabled {
+            limitDesc = "Disabled"
+        } else if effectiveLimit != c.chargeLimitUI {
+            limitDesc = "\(effectiveLimit)% (requested \(c.chargeLimitUI)%)"
+        } else {
+            limitDesc = "\(effectiveLimit)%"
+        }
+        print("  Charge Limit   : \(limitDesc) (PowerUI limits: [\(discrete)])")
     } else {
         print("  Charge Limit   : Read-only (no writable charge-control backend detected)")
     }
@@ -268,7 +279,12 @@ private func runLimit(args: [String]) -> Int32 {
     let resp = sendOrFail(.setChargeLimit(value))
     print(resp.message ?? "Charge limit updated to \(value)%.")
     if let status = resp.status {
-        print("Mode: \(status.mode.displayTitle) | Target BCLM: \(status.targetBclm) | UI SoC: \(status.telemetry.uiSoc)%")
+        if status.chargeControlBackend == .appleSiliconPowerUI {
+            let applied = status.lastAppliedBclm ?? PowerUIClient.snapLimit(status.config.chargeLimitUI, to: status.supportedNativeLimits)
+            print("Mode: \(status.mode.displayTitle) | Native Limit: \(applied)% | UI SoC: \(status.telemetry.uiSoc)%")
+        } else {
+            print("Mode: \(status.mode.displayTitle) | Target BCLM: \(status.targetBclm) | UI SoC: \(status.telemetry.uiSoc)%")
+        }
     }
     return 0
 }

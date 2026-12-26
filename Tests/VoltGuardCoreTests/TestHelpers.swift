@@ -144,6 +144,7 @@ final class MockSMCClient: SMCControlling, @unchecked Sendable {
     private(set) var cutoffWrites: [Bool] = []
     private(set) var chargingInhibitedWrites: [Bool] = []
     private(set) var firmwareWrites: [SMCFirmwareLimitState] = []
+    private(set) var lastSnapshotAdapterCutoffKey: AdapterCutoffKey? = nil
 
     init(
         backend: ChargeControlBackend = .intelBCLM,
@@ -256,7 +257,30 @@ final class MockSMCClient: SMCControlling, @unchecked Sendable {
         includeBCLM: Bool,
         includeCH0J: Bool
     ) -> SMCTelemetrySnapshot {
+        readTelemetrySnapshot(
+            includeSystemPower: includePower,
+            includeAdapterPower: includePower,
+            includeBatteryPower: includePower,
+            includeThermistors: includeThermistors,
+            includeCells: includeCells,
+            includeBCLM: includeBCLM,
+            includeCH0J: includeCH0J,
+            adapterCutoffKey: nil
+        )
+    }
+
+    func readTelemetrySnapshot(
+        includeSystemPower: Bool,
+        includeAdapterPower: Bool,
+        includeBatteryPower: Bool,
+        includeThermistors: Bool,
+        includeCells: Bool,
+        includeBCLM: Bool,
+        includeCH0J: Bool,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> SMCTelemetrySnapshot {
         lock.lock(); defer { lock.unlock() }
+        lastSnapshotAdapterCutoffKey = adapterCutoffKey
         return SMCTelemetrySnapshot(
             bclm: includeBCLM ? Int(bclm) : nil,
             ch0j: includeCH0J ? (adapterCutoff ? 1 : 0) : nil
@@ -268,6 +292,7 @@ final class MockBatteryReader: BatteryReading, @unchecked Sendable {
     private let lock = NSLock()
     var telemetry: BatteryTelemetry
     var diagnostics: BatteryIORegistryDiagnostics
+    private(set) var lastAdapterCutoffKey: AdapterCutoffKey? = nil
 
     init(
         telemetry: BatteryTelemetry = CoreTestSupport.makeTelemetry(),
@@ -282,7 +307,17 @@ final class MockBatteryReader: BatteryReading, @unchecked Sendable {
         ch0jCapability: CH0JCapability,
         strategy: SMCReadStrategy
     ) -> BatteryTelemetry {
+        readTelemetry(smc: smc, ch0jCapability: ch0jCapability, strategy: strategy, adapterCutoffKey: nil)
+    }
+
+    func readTelemetry(
+        smc: (any SMCControlling)?,
+        ch0jCapability: CH0JCapability,
+        strategy: SMCReadStrategy,
+        adapterCutoffKey: AdapterCutoffKey?
+    ) -> BatteryTelemetry {
         lock.lock(); defer { lock.unlock() }
+        lastAdapterCutoffKey = adapterCutoffKey
         return telemetry
     }
 

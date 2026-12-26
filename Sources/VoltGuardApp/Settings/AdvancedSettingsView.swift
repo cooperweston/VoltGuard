@@ -101,6 +101,11 @@ struct AdvancedSettingsView: View {
                             .font(.body.monospaced())
                     }
                 } else if s.chargeControlBackend == .appleSiliconPowerUI {
+                    LabeledContent("Applied native limit") {
+                        Text(s.lastAppliedBclm.map { "\($0)%" } ?? "n/a")
+                            .font(.body.monospaced())
+                            .monospacedDigit()
+                    }
                     LabeledContent("Supported native limits") {
                         Text(s.supportedNativeLimits.isEmpty ? "Unknown" : s.supportedNativeLimits.map { "\($0)%" }.joined(separator: ", "))
                             .font(.body.monospaced())

@@ -138,6 +138,18 @@ public final class PowerUIClient: PowerUIControlling, @unchecked Sendable {
         } ?? clamped
     }
 
+    /// Selects a native limit for inhibitory states (heat protection, pause, discharge,
+    /// calibration low hold) without ever snapping *upward* to a higher discrete limit
+    /// when a lower one exists.
+    public static func inhibitoryLimit(_ requestedUpper: Int, available: [Int]) -> Int {
+        let clamped = max(10, min(100, requestedUpper))
+        guard !available.isEmpty else { return clamped }
+        if let highestAtOrBelow = available.filter({ $0 <= clamped }).max() {
+            return highestAtOrBelow
+        }
+        return available.min() ?? clamped
+    }
+
     private func fetchAvailableLimitsLocked() throws -> [Int] {
         var buffer = [Int32](repeating: 0, count: 64)
         var outCount: Int32 = 0

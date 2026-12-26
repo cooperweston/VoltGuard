@@ -488,6 +488,18 @@ public final class DaemonService: @unchecked Sendable {
                 if enabled && self.config.calibration.isActive {
                     return self.encodeErrorResponseLocked(error: "Stop battery calibration before pausing charging.", nowNs: nowNs)
                 }
+                if enabled,
+                   self.enforcer.chargeControlBackend == .appleSiliconPowerUI,
+                   let minLimit = self.enforcer.supportedNativeLimits.min(),
+                   (!self.telemetryService.lastTelemetry.hasSocReading || self.telemetryService.lastTelemetry.uiSoc < minLimit) {
+                    let socDesc = self.telemetryService.lastTelemetry.hasSocReading
+                        ? "\(self.telemetryService.lastTelemetry.uiSoc)%"
+                        : "current battery level"
+                    return self.encodeErrorResponseLocked(
+                        error: "Cannot pause charging at \(socDesc): macOS native charge limiting (PowerUI) has a minimum limit of \(minLimit)%.",
+                        nowNs: nowNs
+                    )
+                }
                 self.config.pauseChargingActive = enabled
                 self.runtimeState.pausedBaselineSoc = nil
                 if enabled {
@@ -568,6 +580,14 @@ public final class DaemonService: @unchecked Sendable {
                 return self.encodeMutationResponseLocked(successMessage: "Discharge stopped", hardwareError: combinedErr, nowNs: nowNs)
 
             case .startCalibration(let holdSeconds):
+                if self.enforcer.chargeControlBackend == .appleSiliconPowerUI,
+                   let minLimit = self.enforcer.supportedNativeLimits.min(),
+                   minLimit > 15 {
+                    return self.encodeErrorResponseLocked(
+                        error: "Battery calibration is unavailable with macOS native charge limiting (PowerUI): PowerUI cannot hold at 15% on wall power (minimum native limit is \(minLimit)%).",
+                        nowNs: nowNs
+                    )
+                }
                 self.config.enabled = true
                 self.config.topUpActive = false
                 self.config.pauseChargingActive = false
@@ -774,6 +794,7 @@ public final class DaemonService: @unchecked Sendable {
             state: runtimeState,
             ch0jCapability: enforcer.ch0jCapability,
             backend: enforcer.chargeControlBackend,
+            supportedNativeLimits: enforcer.supportedNativeLimits,
             isSleeping: isSleeping,
             now: evalNow,
             calendar: .current

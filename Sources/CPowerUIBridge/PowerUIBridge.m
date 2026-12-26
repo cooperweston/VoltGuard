@@ -20,7 +20,8 @@ typedef BOOL (*VGBoolErrFn)(id, SEL, NSError **);
 
 static pthread_mutex_t gVGLock = PTHREAD_MUTEX_INITIALIZER;
 static id gVGClient = nil;
-static BOOL gVGClientProbed = NO;
+static Class gVGClientClass = Nil;
+static BOOL gVGFrameworkUnavailable = NO;
 
 static void vg_set_error(char **err_out, NSString *message) {
     if (err_out == NULL) {
@@ -38,35 +39,49 @@ static BOOL vg_responds(id obj, const char *sel_name) {
     return obj != nil && [obj respondsToSelector:sel_registerName(sel_name)];
 }
 
+static BOOL vg_class_supports_required_selectors(Class cls) {
+    if (cls == Nil) {
+        return NO;
+    }
+    return [cls instancesRespondToSelector:sel_registerName("initWithClientName:")] &&
+           [cls instancesRespondToSelector:sel_registerName("isMCLSupported")] &&
+           [cls instancesRespondToSelector:sel_registerName("getMCLLimitWithError:")] &&
+           [cls instancesRespondToSelector:sel_registerName("setMCLLimit:error:")] &&
+           [cls instancesRespondToSelector:sel_registerName("isMCLCurrentlyEnabled:")] &&
+           [cls instancesRespondToSelector:sel_registerName("availableChargeLimitsWithError:")] &&
+           [cls instancesRespondToSelector:sel_registerName("disableMCL:")];
+}
+
 // Caller must hold gVGLock.
 static id vg_client_locked(void) {
-    if (gVGClientProbed) {
+    if (gVGClient != nil) {
         return gVGClient;
     }
-    gVGClientProbed = YES;
+    if (gVGFrameworkUnavailable) {
+        return nil;
+    }
 
-    if (dlopen(kVGPowerUIPath, RTLD_NOW) == NULL) {
-        return nil;
+    if (gVGClientClass == Nil) {
+        if (dlopen(kVGPowerUIPath, RTLD_NOW) == NULL) {
+            gVGFrameworkUnavailable = YES;
+            return nil;
+        }
+        Class cls = NSClassFromString(@"PowerUISmartChargeClient");
+        if (!vg_class_supports_required_selectors(cls)) {
+            gVGFrameworkUnavailable = YES;
+            return nil;
+        }
+        gVGClientClass = cls;
     }
-    Class cls = NSClassFromString(@"PowerUISmartChargeClient");
-    if (cls == Nil) {
-        return nil;
-    }
-    id instance = [cls alloc];
-    if (!vg_responds(instance, "initWithClientName:")) {
-        return nil;
-    }
-    instance = ((VGInitWithClientNameFn)objc_msgSend)(
-        instance,
+
+    id instance = ((VGInitWithClientNameFn)objc_msgSend)(
+        [gVGClientClass alloc],
         sel_registerName("initWithClientName:"),
         @"voltguard"
     );
-    if (!vg_responds(instance, "isMCLSupported") ||
-        !vg_responds(instance, "getMCLLimitWithError:") ||
-        !vg_responds(instance, "setMCLLimit:error:") ||
-        !vg_responds(instance, "isMCLCurrentlyEnabled:") ||
-        !vg_responds(instance, "availableChargeLimitsWithError:") ||
-        !vg_responds(instance, "disableMCL:")) {
+    if (instance == nil) {
+        // Transient initialization failure (e.g., early boot before powerd/XPC is ready):
+        // leave gVGFrameworkUnavailable == NO so subsequent calls can retry.
         return nil;
     }
     gVGClient = instance;

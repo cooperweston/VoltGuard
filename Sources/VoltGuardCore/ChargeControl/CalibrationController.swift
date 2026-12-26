@@ -6,6 +6,8 @@ extension BatteryController {
         config: inout VoltGuardConfig,
         state: inout ControllerRuntimeState,
         ch0jCapability: CH0JCapability,
+        backend: ChargeControlBackend = .intelBCLM,
+        supportedNativeLimits: [Int] = [],
         now: Date
     ) -> ControllerDecision? {
         var cal = config.calibration
@@ -78,6 +80,8 @@ extension BatteryController {
                     config: &config,
                     state: state,
                     ch0jCapability: ch0jCapability,
+                    backend: backend,
+                    supportedNativeLimits: supportedNativeLimits,
                     now: now
                 )
             }
@@ -105,6 +109,8 @@ extension BatteryController {
                 config: &config,
                 state: state,
                 ch0jCapability: ch0jCapability,
+                backend: backend,
+                supportedNativeLimits: supportedNativeLimits,
                 now: now
             )
 
@@ -157,6 +163,14 @@ extension BatteryController {
             let inhibit = inhibitBclm(for: telemetry.uiSoc)
             state.lastAppliedInhibitoryBclm = inhibit
             let fw = Self.firmwareWindow(upper: max(15, telemetry.uiSoc))
+            let holdNote: String
+            if backend == .appleSiliconPowerUI,
+               let minLimit = supportedNativeLimits.min(),
+               minLimit > 15 {
+                holdNote = "\(cal.phase.displayName) — macOS native limiting cannot hold at 15% on wall power (minimum limit \(minLimit)%)."
+            } else {
+                holdNote = "\(cal.phase.displayName) — \(remaining) remaining."
+            }
             return ControllerDecision(
                 targetBclm: inhibit,
                 targetCh0j: false,
@@ -165,7 +179,7 @@ extension BatteryController {
                 targetFirmwareUpper: fw.upper,
                 targetFirmwareLower: fw.lower,
                 mode: .calibrating,
-                statusNote: "\(cal.phase.displayName) — \(remaining) remaining.",
+                statusNote: holdNote,
                 updatedConfig: config,
                 updatedState: state,
                 preventSleep: allowPreventSleep
@@ -267,6 +281,8 @@ extension BatteryController {
         config: inout VoltGuardConfig,
         state: ControllerRuntimeState,
         ch0jCapability: CH0JCapability,
+        backend: ChargeControlBackend = .intelBCLM,
+        supportedNativeLimits: [Int] = [],
         now: Date
     ) -> ControllerDecision {
         let allowPreventSleep = config.preventSleepDuringActiveOps
@@ -279,9 +295,17 @@ extension BatteryController {
             cal.needsManualUnplug = false
             cal.needsManualPlugIn = !telemetry.externalConnected
             config.calibration = cal
-            let note = telemetry.externalConnected
-                ? "\(cal.phase.displayName) — reached \(telemetry.uiSoc)%."
-                : "\(cal.phase.displayName) — reached \(telemetry.uiSoc)%; reconnect power adapter."
+            let note: String
+            if telemetry.externalConnected,
+               backend == .appleSiliconPowerUI,
+               let minLimit = supportedNativeLimits.min(),
+               minLimit > 15 {
+                note = "\(cal.phase.displayName) — macOS native limiting cannot hold at 15% on wall power (minimum limit \(minLimit)%)."
+            } else {
+                note = telemetry.externalConnected
+                    ? "\(cal.phase.displayName) — reached \(telemetry.uiSoc)%."
+                    : "\(cal.phase.displayName) — reached \(telemetry.uiSoc)%; reconnect power adapter."
+            }
             let fw = Self.firmwareWindow(upper: max(15, telemetry.uiSoc))
             return ControllerDecision(
                 targetBclm: inhibitBclm(for: telemetry.uiSoc),

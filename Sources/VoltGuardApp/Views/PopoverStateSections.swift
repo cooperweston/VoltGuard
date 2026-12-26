@@ -211,6 +211,12 @@ struct PopoverInlineDiagnosticsWrapper: View {
                         diagLine("Firmware limit", fwDesc)
                     } else if s.chargeControlBackend.usesSoftwareChargingSwitch {
                         diagLine("\(s.chargeControlBackend.shortBadgeLabel) switch", s.chargingInhibited ? "Inhibited (Hold)" : "Allowed (Charge)")
+                    } else if s.chargeControlBackend == .appleSiliconPowerUI {
+                        let applied = s.lastAppliedBclm ?? s.effectiveChargeLimitUI
+                        let limitDesc = (s.limitEnabled && applied != s.chargeLimitUI)
+                            ? "\(applied)% (requested \(s.chargeLimitUI)%)"
+                            : "\(applied)%"
+                        diagLine("Native limit", limitDesc)
                     }
                     diagLine("\(s.adapterCutoffKey?.rawValue ?? "AC cutoff") cutoff", s.ch0jCapability.displayLabel)
                     diagLine(

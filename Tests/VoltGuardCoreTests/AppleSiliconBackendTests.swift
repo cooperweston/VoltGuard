@@ -217,4 +217,85 @@ final class AppleSiliconBackendTests: XCTestCase {
         XCTAssertFalse(d.targetCh0j)
         XCTAssertFalse(d.updatedState.sailingHolding)
     }
+
+    func testPowerUIInhibitoryLimitNeverSnapsUpward() {
+        let discrete = [80, 85, 90, 95, 100]
+        // Below floor: falls back to lowest available limit (80)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(62, available: discrete), 80)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(15, available: discrete), 80)
+        // Between limits: picks highest available <= requested (never snaps upward like snapLimit(83) -> 85)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(83, available: discrete), 80)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(84, available: discrete), 80)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(89, available: discrete), 85)
+        // Exact matches
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(80, available: discrete), 80)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(85, available: discrete), 85)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(100, available: discrete), 100)
+        // Empty available list: returns clamped requested value
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(72, available: []), 72)
+        XCTAssertEqual(PowerUIClient.inhibitoryLimit(5, available: []), 10)
+    }
+
+    func testPowerUIHonestStatusNotesForHeatPauseAndCalibrationHold15() {
+        let discrete = [80, 85, 90, 95, 100]
+        let baseCfg = VoltGuardConfig(enabled: true, chargeLimitUI: 80, heatProtectionEnabled: true, heatProtectionMaxTempC: 40, heatProtectionResumeTempC: 35)
+
+        // Heat protection below PowerUI floor (70% < 80%) must NOT falsely claim charging is paused
+        let heatBelow = controller.evaluate(
+            telemetry: CoreTestSupport.makeTelemetry(uiSoc: 70, temperatureC: 42.0, externalConnected: true, isCharging: true),
+            config: baseCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .notPresent,
+            backend: .appleSiliconPowerUI,
+            supportedNativeLimits: discrete
+        )
+        XCTAssertEqual(heatBelow.mode, .heatProtected)
+        XCTAssertTrue(heatBelow.statusNote.contains("cannot pause charging below 80%"), "Unexpected note: \(heatBelow.statusNote)")
+
+        // Heat protection above PowerUI floor (90% >= 80%) can pause charging normally
+        let heatAbove = controller.evaluate(
+            telemetry: CoreTestSupport.makeTelemetry(uiSoc: 90, temperatureC: 42.0, externalConnected: true, isCharging: true),
+            config: baseCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .notPresent,
+            backend: .appleSiliconPowerUI,
+            supportedNativeLimits: discrete
+        )
+        XCTAssertEqual(heatAbove.mode, .heatProtected)
+        XCTAssertTrue(heatAbove.statusNote.contains("charging paused"), "Unexpected note: \(heatAbove.statusNote)")
+
+        // Pause Charging below PowerUI floor (72% < 80%) must NOT claim charging is paused
+        var pauseCfg = baseCfg
+        pauseCfg.pauseChargingActive = true
+        let pauseBelow = controller.evaluate(
+            telemetry: CoreTestSupport.makeTelemetry(uiSoc: 72, temperatureC: 30.0, externalConnected: true, isCharging: true),
+            config: pauseCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .notPresent,
+            backend: .appleSiliconPowerUI,
+            supportedNativeLimits: discrete
+        )
+        XCTAssertEqual(pauseBelow.mode, .pausedOnAC)
+        XCTAssertTrue(pauseBelow.statusNote.contains("cannot pause charging below 80%"), "Unexpected note: \(pauseBelow.statusNote)")
+
+        // Calibration holdingAt15 on PowerUI (minLimit 80 > 15) must report inability to hold at 15%
+        var calCfg = baseCfg
+        calCfg.calibration = CalibrationState(
+            phase: .holdingAt15,
+            phaseStartedAt: CoreTestSupport.baseDate,
+            holdDurationSeconds: 600
+        )
+        let calHold15 = controller.evaluate(
+            telemetry: CoreTestSupport.makeTelemetry(uiSoc: 15, temperatureC: 30.0, externalConnected: true, isCharging: false),
+            config: calCfg,
+            state: ControllerRuntimeState(),
+            ch0jCapability: .notPresent,
+            backend: .appleSiliconPowerUI,
+            supportedNativeLimits: discrete,
+            now: CoreTestSupport.baseDate.addingTimeInterval(30)
+        )
+        XCTAssertEqual(calHold15.mode, .calibrating)
+        XCTAssertTrue(calHold15.statusNote.contains("cannot hold at 15%"), "Unexpected note: \(calHold15.statusNote)")
+        XCTAssertTrue(calHold15.statusNote.contains("80%"), "Unexpected note: \(calHold15.statusNote)")
+    }
 }

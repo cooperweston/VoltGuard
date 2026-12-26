@@ -32,6 +32,21 @@ public final class HardwareEnforcer {
     public private(set) var lastHardwareVerifiedAt: Date?
     public private(set) var lastBclmVerifyNs: UInt64 = 0
 
+    public var hasKnownChargeControlState: Bool {
+        switch chargeControlBackend {
+        case .intelBCLM:
+            return lastKnownBclm != nil
+        case .appleSiliconFirmware:
+            return lastKnownFirmwareLimit != nil
+        case .appleSiliconCH0B, .appleSiliconCHTE:
+            return lastKnownChargingInhibited != nil
+        case .appleSiliconPowerUI:
+            return lastKnownPowerUIState != nil
+        case .unsupported:
+            return true
+        }
+    }
+
     public init(smc: any SMCControlling, powerUI: any PowerUIControlling) {
         self.smc = smc
         self.powerUI = powerUI
@@ -106,6 +121,7 @@ public final class HardwareEnforcer {
         case .appleSiliconPowerUI:
             if let state = try? powerUI.getLimit() {
                 lastKnownPowerUIState = state
+                lastAppliedBclm = state.enabled ? state.limit : 100
                 lastHardwareVerifiedAt = Date()
                 lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
                 DaemonLogger.info("Initial PowerUI limit: enabled=\(state.enabled), limit=\(state.limit)%, discrete=\(supportedNativeLimits)")
@@ -190,6 +206,7 @@ public final class HardwareEnforcer {
     ) -> String? {
         var hardwareError: String? = nil
         let verifyHardware = forceReapply
+            || !hasKnownChargeControlState
             || (lastBclmVerifyNs == 0)
             || ((nowNs &- lastBclmVerifyNs) >= TelemetryService.bclmVerifyIntervalNs)
 
@@ -198,12 +215,26 @@ public final class HardwareEnforcer {
         }
 
         func applyBclmIfNeeded(_ target: UInt8, force: Bool) {
-            let currentBclm: UInt8? = {
-                if telemetry.smcBclmFresh, let b = telemetry.smcBclm { return UInt8(clamping: b) }
-                if let known = lastKnownBclm { return UInt8(clamping: known) }
-                return try? smc.readBCLM()
-            }()
+            let didLiveRead: Bool
+            let currentBclm: UInt8?
+            if telemetry.smcBclmFresh, let b = telemetry.smcBclm {
+                currentBclm = UInt8(clamping: b)
+                didLiveRead = false
+            } else if let known = lastKnownBclm {
+                currentBclm = UInt8(clamping: known)
+                didLiveRead = false
+            } else {
+                currentBclm = try? smc.readBCLM()
+                didLiveRead = (currentBclm != nil)
+            }
             if !force && currentBclm == target {
+                if didLiveRead, let b = currentBclm {
+                    lastKnownBclm = Int(b)
+                    telemetry.smcBclm = Int(b)
+                    telemetry.smcBclmFresh = true
+                    lastHardwareVerifiedAt = evalNow
+                    lastBclmVerifyNs = nowNs
+                }
                 return
             }
             do {
@@ -214,8 +245,8 @@ public final class HardwareEnforcer {
                 telemetry.smcBclmFresh = true
                 lastKnownBclm = Int(readback)
                 if readback == target {
-                    lastHardwareVerifiedAt = Date()
-                    lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                    lastHardwareVerifiedAt = evalNow
+                    lastBclmVerifyNs = nowNs
                     DaemonLogger.info(
                         "Applied & verified SMC BCLM: \(currentBclm.map(String.init) ?? "?") -> \(target) " +
                         "[reason=\(reason), mode=\(decision.mode.rawValue), uiSoC=\(telemetry.uiSoc)%, rawSoC=\(telemetry.rawSoc)%]"
@@ -239,6 +270,7 @@ public final class HardwareEnforcer {
                 state: runtimeState,
                 ch0jCapability: ch0jCapability,
                 backend: chargeControlBackend,
+                supportedNativeLimits: supportedNativeLimits,
                 isSleeping: isSleeping,
                 now: evalNow,
                 calendar: .current
@@ -269,11 +301,17 @@ public final class HardwareEnforcer {
 
             case .appleSiliconCH0B, .appleSiliconCHTE:
                 let desiredInhibited = !decision.targetChargingEnabled
-                let currentInhibited: Bool? = (verifyHardware || lastKnownChargingInhibited == nil)
+                let didLiveRead = verifyHardware || lastKnownChargingInhibited == nil
+                let currentInhibited: Bool? = didLiveRead
                     ? (try? smc.readChargingInhibited(backend: chargeControlBackend))
                     : lastKnownChargingInhibited
                 if !force && currentInhibited == desiredInhibited {
                     lastKnownChargingInhibited = desiredInhibited
+                    telemetry.smcChargingInhibited = desiredInhibited
+                    if didLiveRead {
+                        lastHardwareVerifiedAt = evalNow
+                        lastBclmVerifyNs = nowNs
+                    }
                     return
                 }
                 do {
@@ -283,8 +321,8 @@ public final class HardwareEnforcer {
                     lastAppliedBclm = Int(decision.targetBclm)
                     telemetry.smcChargingInhibited = readback
                     if readback == desiredInhibited {
-                        lastHardwareVerifiedAt = Date()
-                        lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                        lastHardwareVerifiedAt = evalNow
+                        lastBclmVerifyNs = nowNs
                         DaemonLogger.info(
                             "Applied & verified \(chargeControlBackend.shortBadgeLabel) inhibited=\(readback) " +
                             "[reason=\(reason), mode=\(decision.mode.rawValue), uiSoC=\(telemetry.uiSoc)%]"
@@ -308,7 +346,8 @@ public final class HardwareEnforcer {
                     lower: decision.targetFirmwareLower,
                     upper: decision.targetFirmwareUpper
                 )
-                let current: SMCFirmwareLimitState? = (verifyHardware || lastKnownFirmwareLimit == nil)
+                let didLiveRead = verifyHardware || lastKnownFirmwareLimit == nil
+                let current: SMCFirmwareLimitState? = didLiveRead
                     ? (try? smc.readFirmwareChargeLimit())
                     : lastKnownFirmwareLimit
                 let matches: Bool = {
@@ -316,8 +355,14 @@ public final class HardwareEnforcer {
                     if !desired.active { return !current.active }
                     return current == desired
                 }()
-                if !force && matches {
+                if !force && matches, let current {
                     lastKnownFirmwareLimit = current
+                    telemetry.smcFirmwareUpper = Int(current.upper)
+                    telemetry.smcFirmwareLower = Int(current.lower)
+                    if didLiveRead {
+                        lastHardwareVerifiedAt = evalNow
+                        lastBclmVerifyNs = nowNs
+                    }
                     return
                 }
                 do {
@@ -333,8 +378,8 @@ public final class HardwareEnforcer {
                     telemetry.smcFirmwareLower = Int(readback.lower)
                     let verified = (!desired.active && !readback.active) || (desired.active && readback == desired)
                     if verified {
-                        lastHardwareVerifiedAt = Date()
-                        lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                        lastHardwareVerifiedAt = evalNow
+                        lastBclmVerifyNs = nowNs
                         DaemonLogger.info(
                             "Applied & verified firmware limit active=\(readback.active) \(readback.lower)%-\(readback.upper)% [reason=\(reason)]"
                         )
@@ -353,10 +398,68 @@ public final class HardwareEnforcer {
 
             case .appleSiliconPowerUI:
                 let wantActive = decision.targetFirmwareActive && decision.targetFirmwareUpper < 100
+                let requestedUpper = Int(decision.targetFirmwareUpper)
+                let isInhibitory = !decision.targetChargingEnabled && (
+                    decision.mode == .heatProtected
+                    || decision.mode == .pausedOnAC
+                    || decision.mode == .discharging
+                    || decision.mode == .dischargingManualNeeded
+                    || (decision.mode == .calibrating
+                        && (config.calibration.phase == .dischargingTo15 || config.calibration.phase == .holdingAt15))
+                )
                 let targetLimit = wantActive
-                    ? PowerUIClient.snapLimit(Int(decision.targetFirmwareUpper), to: supportedNativeLimits)
+                    ? (isInhibitory
+                        ? PowerUIClient.inhibitoryLimit(requestedUpper, available: supportedNativeLimits)
+                        : PowerUIClient.snapLimit(requestedUpper, to: supportedNativeLimits))
                     : 100
-                let current: (limit: Int, enabled: Bool)? = (verifyHardware || lastKnownPowerUIState == nil)
+
+                let acCutoffWillInhibit = !isSleeping
+                    && powerWatcherReady
+                    && ch0jCapability == .supported
+                    && (adapterCutoffKey != nil)
+                    && decision.targetCh0j
+                let dischargingOnBattery = !telemetry.externalConnected && (
+                    decision.mode == .discharging
+                    || (decision.mode == .calibrating && config.calibration.phase == .dischargingTo15)
+                )
+                let powerUIInhibitionError: String? = {
+                    guard isInhibitory && wantActive && !acCutoffWillInhibit && !dischargingOnBattery else {
+                        return nil
+                    }
+                    let minLimit = supportedNativeLimits.min()
+                    let isCalHold15 = (decision.mode == .calibrating && config.calibration.phase == .holdingAt15)
+                    let cannotEnforce: Bool = {
+                        if let minLimit,
+                           requestedUpper < minLimit,
+                           (!telemetry.hasSocReading || targetLimit > telemetry.uiSoc || isCalHold15) {
+                            return true
+                        }
+                        if telemetry.hasSocReading && targetLimit > telemetry.uiSoc {
+                            return true
+                        }
+                        return false
+                    }()
+                    guard cannotEnforce else { return nil }
+                    let opName: String = {
+                        switch decision.mode {
+                        case .heatProtected: return "Heat Protection"
+                        case .pausedOnAC: return "Pause Charging"
+                        case .discharging, .dischargingManualNeeded: return "Discharge"
+                        case .calibrating:
+                            return isCalHold15 ? "Calibration 15% hold" : "Calibration discharge"
+                        default: return decision.mode.displayTitle
+                        }
+                    }()
+                    let floorLabel = "\(minLimit ?? targetLimit)%"
+                    if isCalHold15 {
+                        return "\(opName) cannot be enforced on wall power: PowerUI minimum native limit is \(floorLabel) (cannot hold at 15%). Applied best-effort \(targetLimit)% cap."
+                    }
+                    let socLabel = telemetry.hasSocReading ? "\(telemetry.uiSoc)%" : "unknown SoC"
+                    return "\(opName) cannot inhibit charging at \(socLabel): PowerUI minimum native limit is \(floorLabel). Applied best-effort \(targetLimit)% cap."
+                }()
+
+                let didLiveRead = verifyHardware || lastKnownPowerUIState == nil
+                let current: (limit: Int, enabled: Bool)? = didLiveRead
                     ? (try? powerUI.getLimit())
                     : lastKnownPowerUIState
                 let matches: Bool = {
@@ -364,8 +467,16 @@ public final class HardwareEnforcer {
                     if !wantActive { return !current.enabled }
                     return current.enabled && current.limit == targetLimit
                 }()
-                if !force && matches {
+                if !force && matches, let current {
                     lastKnownPowerUIState = current
+                    lastAppliedBclm = wantActive ? targetLimit : 100
+                    if didLiveRead {
+                        lastHardwareVerifiedAt = evalNow
+                        lastBclmVerifyNs = nowNs
+                    }
+                    if let powerUIInhibitionError {
+                        appendError(powerUIInhibitionError)
+                    }
                     return
                 }
                 do {
@@ -379,8 +490,8 @@ public final class HardwareEnforcer {
                     lastAppliedBclm = wantActive ? targetLimit : 100
                     let verified = (!wantActive && !readback.enabled) || (wantActive && readback.enabled && readback.limit == targetLimit)
                     if verified {
-                        lastHardwareVerifiedAt = Date()
-                        lastBclmVerifyNs = DispatchTime.now().uptimeNanoseconds
+                        lastHardwareVerifiedAt = evalNow
+                        lastBclmVerifyNs = nowNs
                         DaemonLogger.info("Applied & verified PowerUI limit: enabled=\(readback.enabled), limit=\(readback.limit)% [reason=\(reason)]")
                     } else {
                         let msg = "PowerUI limit readback mismatch: desired \(wantActive ? "\(targetLimit)%" : "disabled"), got enabled=\(readback.enabled) limit=\(readback.limit)%"
@@ -391,6 +502,9 @@ public final class HardwareEnforcer {
                     let msg = "Failed applying PowerUI native limit: \(error.localizedDescription)"
                     appendError(msg)
                     DaemonLogger.error("\(msg) [\(reason)]")
+                }
+                if let powerUIInhibitionError {
+                    appendError(powerUIInhibitionError)
                 }
 
             case .unsupported:

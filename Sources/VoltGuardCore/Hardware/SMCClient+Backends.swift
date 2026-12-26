@@ -96,11 +96,25 @@ extension SMCClient {
         defer { lock.unlock() }
         switch backend {
         case .appleSiliconCH0B:
-            let (_, size, bytes) = try readKeyRawLocked(code: FourCC.ch0b, keyName: "CH0B")
-            guard size >= 1 else {
-                throw SMCError.invalidDataSize(key: "CH0B", expected: 1, actual: size)
+            let (_, sizeB, bytesB) = try readKeyRawLocked(code: FourCC.ch0b, keyName: "CH0B")
+            guard sizeB >= 1 else {
+                throw SMCError.invalidDataSize(key: "CH0B", expected: 1, actual: sizeB)
             }
-            return bytes.0 != 0
+            let (_, sizeC, bytesC) = try readKeyRawLocked(code: FourCC.ch0c, keyName: "CH0C")
+            guard sizeC >= 1 else {
+                throw SMCError.invalidDataSize(key: "CH0C", expected: 1, actual: sizeC)
+            }
+            let ch0bInhibited = bytesB.0 != 0
+            let ch0cInhibited = bytesC.0 != 0
+            if ch0bInhibited != ch0cInhibited {
+                throw SMCError.inconsistentDualKey(
+                    key1: "CH0B",
+                    value1: bytesB.0,
+                    key2: "CH0C",
+                    value2: bytesC.0
+                )
+            }
+            return ch0bInhibited
         case .appleSiliconCHTE:
             let (_, size, bytes) = try readKeyRawLocked(code: FourCC.chte, keyName: "CHTE")
             guard size >= 4 else {
@@ -118,8 +132,15 @@ extension SMCClient {
         switch backend {
         case .appleSiliconCH0B:
             let byte: UInt8 = inhibited ? 0x02 : 0x00
+            let previousCH0B = (try? readKeyRawLocked(code: FourCC.ch0b, keyName: "CH0B"))
+                .flatMap { $0.size >= 1 ? $0.bytes.0 : nil } ?? (inhibited ? 0x00 : 0x02)
             try writeSingleByteKeyLocked(code: FourCC.ch0b, keyName: "CH0B", value: byte)
-            try writeSingleByteKeyLocked(code: FourCC.ch0c, keyName: "CH0C", value: byte)
+            do {
+                try writeSingleByteKeyLocked(code: FourCC.ch0c, keyName: "CH0C", value: byte)
+            } catch {
+                _ = try? writeSingleByteKeyLocked(code: FourCC.ch0b, keyName: "CH0B", value: previousCH0B)
+                throw error
+            }
         case .appleSiliconCHTE:
             let info = try getKeyInfoLocked(code: FourCC.chte, keyName: "CHTE")
             guard info.dataSize == 4 else {

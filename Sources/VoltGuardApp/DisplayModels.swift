@@ -35,9 +35,19 @@ final class MenuBarDisplayModel: ObservableObject {
 
         if connectionState.isConnected, let status {
             let t = status.telemetry
+            let displayedLimit: Int = {
+                guard status.chargeControlBackend == .appleSiliconPowerUI else {
+                    return status.config.chargeLimitUI
+                }
+                if !status.config.enabled || status.mode == .topUp || status.config.chargeLimitUI >= 100 {
+                    return 100
+                }
+                return status.lastAppliedBclm
+                    ?? PowerUIClient.snapLimit(status.config.chargeLimitUI, to: status.supportedNativeLimits)
+            }()
             nextSoc = t.uiSoc
             nextMode = status.mode
-            nextLimit = status.config.chargeLimitUI
+            nextLimit = displayedLimit
             nextEnabled = status.config.enabled
             nextPct = t.hasSocReading ? VoltGuardFormatters.percent(t.uiSoc) : "--"
 
@@ -64,7 +74,7 @@ final class MenuBarDisplayModel: ObservableObject {
                 nextWatts = nil
             }
 
-            let limitDesc = status.config.enabled ? "\(status.config.chargeLimitUI)% limit" : "limiter off"
+            let limitDesc = status.config.enabled ? "\(displayedLimit)% limit" : "limiter off"
             nextTooltip = "VoltGuard: \(nextPct), \(status.mode.shortStatusTitle.lowercased()) (\(limitDesc))"
             nextA11y = "VoltGuard, battery \(nextPct), \(status.mode.shortStatusTitle), \(limitDesc)"
         } else if case .connecting = connectionState {
@@ -137,6 +147,8 @@ final class HeaderDisplayModel: ObservableObject {
         var ch0jCapability: CH0JCapability = .unknown
         var chargeControlBackend: ChargeControlBackend = .intelBCLM
         var adapterCutoffKey: AdapterCutoffKey? = nil
+        var lastAppliedBclm: Int? = nil
+        var supportedNativeLimits: [Int] = []
         var chargingInhibited: Bool = false
         var firmwareLower: Int? = nil
         var firmwareUpper: Int? = nil
@@ -144,6 +156,16 @@ final class HeaderDisplayModel: ObservableObject {
         var cellCount: Int = 0
         var localFallbackSoc: Int? = nil
         var localFallbackExternal: Bool = false
+
+        var effectiveChargeLimitUI: Int {
+            guard chargeControlBackend == .appleSiliconPowerUI else {
+                return chargeLimitUI
+            }
+            if !limitEnabled || mode == .topUp || chargeLimitUI >= 100 {
+                return 100
+            }
+            return lastAppliedBclm ?? PowerUIClient.snapLimit(chargeLimitUI, to: supportedNativeLimits)
+        }
     }
 
     @Published var snapshot = Snapshot()
@@ -192,18 +214,21 @@ final class HeaderDisplayModel: ObservableObject {
             next.adapterPowerWatts = (t.adapterPowerWatts * 10.0).rounded() / 10.0
             next.systemPowerWatts = (t.systemPowerWatts * 10.0).rounded() / 10.0
             next.batteryPowerWatts = (t.batteryPowerWatts * 10.0).rounded() / 10.0
-            next.estimatedMinutesToLimit = c.enabled && !c.topUpActive && c.chargeLimitUI < 100
-                ? VoltGuardFormatters.estimatedMinutesToLimit(telemetry: t, limitUI: c.chargeLimitUI)
-                : nil
-            next.systemTimeRemainingMin = t.timeRemainingMin
             next.ch0jCapability = status.ch0jCapability
             next.chargeControlBackend = status.chargeControlBackend
             next.adapterCutoffKey = status.adapterCutoffKey
+            next.lastAppliedBclm = status.lastAppliedBclm
+            next.supportedNativeLimits = status.supportedNativeLimits
             next.chargingInhibited = status.chargingInhibited
             next.firmwareLower = t.smcFirmwareLower
             next.firmwareUpper = t.smcFirmwareUpper
             next.cellDeltaMv = t.cellDeltaMv
             next.cellCount = t.cellVoltagesMv.count
+            let effectiveLimit = next.effectiveChargeLimitUI
+            next.estimatedMinutesToLimit = c.enabled && !c.topUpActive && effectiveLimit < 100
+                ? VoltGuardFormatters.estimatedMinutesToLimit(telemetry: t, limitUI: effectiveLimit)
+                : nil
+            next.systemTimeRemainingMin = t.timeRemainingMin
         }
         if snapshot != next {
             snapshot = next
@@ -312,6 +337,16 @@ final class TelemetryDisplayModel: ObservableObject {
         var limitEnabled: Bool = true
         var topUpActive: Bool = false
         var isReadOnlyFallback: Bool = false
+
+        var effectiveChargeLimitUI: Int {
+            guard chargeControlBackend == .appleSiliconPowerUI else {
+                return chargeLimitUI
+            }
+            if !limitEnabled || topUpActive || chargeLimitUI >= 100 {
+                return 100
+            }
+            return lastAppliedBclm ?? PowerUIClient.snapLimit(chargeLimitUI, to: supportedNativeLimits)
+        }
     }
 
     @Published var snapshot = Snapshot()

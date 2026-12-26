@@ -256,10 +256,11 @@ struct TelemetryTabView: View {
 
     @ViewBuilder
     private var timeEstimateRow: some View {
-        if t.isCharging && s.limitEnabled && !s.topUpActive && s.chargeLimitUI < 100 {
-            if let mins = VoltGuardFormatters.estimatedMinutesToLimit(telemetry: t, limitUI: s.chargeLimitUI),
+        let effectiveLimit = s.effectiveChargeLimitUI
+        if t.isCharging && s.limitEnabled && !s.topUpActive && effectiveLimit < 100 {
+            if let mins = VoltGuardFormatters.estimatedMinutesToLimit(telemetry: t, limitUI: effectiveLimit),
                let formatted = VoltGuardFormatters.timeRemaining(mins) {
-                LabeledContent("Estimated time to \(s.chargeLimitUI)%") {
+                LabeledContent("Estimated time to \(effectiveLimit)%") {
                     Text(formatted)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)

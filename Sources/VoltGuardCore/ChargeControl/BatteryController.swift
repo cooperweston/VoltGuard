@@ -24,6 +24,7 @@ public struct BatteryController: Sendable {
         state: ControllerRuntimeState,
         ch0jCapability: CH0JCapability,
         backend: ChargeControlBackend = .intelBCLM,
+        supportedNativeLimits: [Int] = [],
         isSleeping: Bool = false,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -111,6 +112,14 @@ public struct BatteryController: Sendable {
                 ? "\(String(format: "%.1f", telemetry.temperatureC))°C"
                 : "sensor unavailable"
             let resumeStr = String(format: "%.1f", updatedConfig.heatProtectionResumeTempC)
+            let heatNote: String
+            if backend == .appleSiliconPowerUI,
+               let minLimit = supportedNativeLimits.min(),
+               minLimit > telemetry.uiSoc {
+                heatNote = "Battery temp \(tempStr) — macOS native limiting cannot pause charging below \(minLimit)% (currently \(telemetry.uiSoc)%); holding \(minLimit)% cap until <= \(resumeStr)°C."
+            } else {
+                heatNote = "Battery temp \(tempStr) — charging paused until <= \(resumeStr)°C."
+            }
             return ControllerDecision(
                 targetBclm: inhibit,
                 targetCh0j: false,
@@ -119,7 +128,7 @@ public struct BatteryController: Sendable {
                 targetFirmwareUpper: w.upper,
                 targetFirmwareLower: w.lower,
                 mode: .heatProtected,
-                statusNote: "Battery temp \(tempStr) — charging paused until <= \(resumeStr)°C.",
+                statusNote: heatNote,
                 updatedConfig: updatedConfig,
                 updatedState: updatedState,
                 preventSleep: false
@@ -133,6 +142,8 @@ public struct BatteryController: Sendable {
                 config: &updatedConfig,
                 state: &updatedState,
                 ch0jCapability: ch0jCapability,
+                backend: backend,
+                supportedNativeLimits: supportedNativeLimits,
                 now: now
             ) {
                 return decision
@@ -249,9 +260,17 @@ public struct BatteryController: Sendable {
             let fw = Self.firmwareWindow(upper: Int(bclm))
             updatedState.lastAppliedInhibitoryBclm = bclm
             let mode: OperatingMode = telemetry.externalConnected ? .pausedOnAC : .onBattery
-            let note = telemetry.externalConnected
-                ? "Charging paused at \(telemetry.uiSoc)% on wall power."
-                : "Charging paused (on battery at \(telemetry.uiSoc)%)."
+            let note: String
+            if telemetry.externalConnected,
+               backend == .appleSiliconPowerUI,
+               let minLimit = supportedNativeLimits.min(),
+               minLimit > telemetry.uiSoc {
+                note = "macOS native limiting cannot pause charging below \(minLimit)% (currently \(telemetry.uiSoc)%); holding \(minLimit)% cap."
+            } else {
+                note = telemetry.externalConnected
+                    ? "Charging paused at \(telemetry.uiSoc)% on wall power."
+                    : "Charging paused (on battery at \(telemetry.uiSoc)%)."
+            }
             return ControllerDecision(
                 targetBclm: bclm,
                 targetCh0j: false,

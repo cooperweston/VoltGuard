@@ -56,7 +56,12 @@ private func runProbeOnly() -> Int32 {
     if let smc = smcOrNil {
         let detected = smc.detectChargeControlBackend(powerUI: powerUI)
         let adapterProbe = smc.probeAdapterCutoff(backend: detected.backend)
-        let telemetry = reader.readTelemetry(smc: smc, ch0jCapability: adapterProbe.capability)
+        let telemetry = reader.readTelemetry(
+            smc: smc,
+            ch0jCapability: adapterProbe.capability,
+            strategy: .full,
+            adapterCutoffKey: adapterProbe.key
+        )
 
         print("SMC Connection : OK")
         print("Control Backend: \(detected.backend.displayName) [\(detected.backend.rawValue)]")
